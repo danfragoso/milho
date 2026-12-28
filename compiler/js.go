@@ -283,6 +283,26 @@ func indentLines(code, prefix string) string {
 	return strings.Join(lines, "\n")
 }
 
+func isDirectArrowBlock(code string) bool {
+	trimmed := strings.TrimSpace(code)
+	if !strings.HasPrefix(trimmed, "(") {
+		return false
+	}
+	depth := 0
+	for i, r := range trimmed {
+		if r == '(' {
+			depth++
+		} else if r == ')' {
+			depth--
+			if depth == 0 {
+				rest := strings.TrimSpace(trimmed[i+1:])
+				return strings.HasPrefix(rest, "=> {")
+			}
+		}
+	}
+	return false
+}
+
 func prefixMultiline(code, firstPrefix, contPrefix string) string {
 	lines := strings.Split(code, "\n")
 	if len(lines) == 1 {
@@ -494,6 +514,9 @@ func (c *jsCompiler) program(exprs []mir.Expression) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if strings.Contains(code, "\n") {
+			code = prefixMultiline(code, "", "  ")
+		}
 		b.WriteString(code + ";\n")
 	}
 	return b.String(), nil
@@ -513,7 +536,11 @@ func (c *jsCompiler) defStatement(expr mir.Expression) (string, error) {
 		return "", err
 	}
 	c.risk[name] = c.fractionRisk(es[2], c.risk)
-	return "var " + mangleName(name) + " = " + value + ";", nil
+	stmt := "var " + mangleName(name) + " = " + value + ";"
+	if strings.Contains(value, "\n") && !isDirectArrowBlock(value) {
+		stmt = prefixMultiline(stmt, "", "  ")
+	}
+	return stmt, nil
 }
 
 func (c *jsCompiler) defnStatement(expr mir.Expression) (string, error) {
@@ -530,7 +557,11 @@ func (c *jsCompiler) defnStatement(expr mir.Expression) (string, error) {
 		return "", err
 	}
 	c.risk[name] = c.fnResultRisk(es[2:], c.risk)
-	return "var " + mangleName(name) + " = " + fn + ";", nil
+	stmt := "var " + mangleName(name) + " = " + fn + ";"
+	if strings.Contains(fn, "\n") && !isDirectArrowBlock(fn) {
+		stmt = prefixMultiline(stmt, "", "  ")
+	}
+	return stmt, nil
 }
 
 func (c *jsCompiler) parseDef(expr mir.Expression) (string, string, error) {
