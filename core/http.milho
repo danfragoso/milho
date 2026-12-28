@@ -6,6 +6,10 @@
 (defn server-create (port)
   (http-server-create port))
 
+; Listen on one address only, e.g. (server-create-on 8080 "127.0.0.1")
+(defn server-create-on (port host)
+  (http-server-create port host))
+
 (defn server-route (server method path handler)
   (http-server-route server method path handler))
 
@@ -89,6 +93,12 @@
   (do
     (def with-status (response-status res 404))
     (response-body with-status body)))
+
+(defn response-redirect (res location)
+  (do
+    (def with-status (response-status res 302))
+    (def with-header (response-header with-status "Location" location))
+    (response-body with-header "")))
 
 (defn response-error (res body)
   (do

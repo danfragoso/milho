@@ -1,20 +1,27 @@
 package interpreter
 
 import (
+	"fmt"
+
 	"github.com/danfragoso/milho/mir"
 	"github.com/danfragoso/milho/parser"
 	"github.com/danfragoso/milho/tokenizer"
 )
 
 func CreateSession(node *parser.Node) (*mir.Session, error) {
-	sess := &mir.Session{
-		SyntaxTree: node,
-		CallStack:  &mir.CallStack{},
+	sess := mir.NewSession(node)
+	tokens, err := tokenizer.Tokenize(builtinInjector + functionInjector)
+	if err != nil {
+		return nil, fmt.Errorf("prelude: %s", err)
 	}
-	tokens, _ := tokenizer.Tokenize(builtinInjector + functionInjector)
-	nodes, _ := parser.Parse(tokens)
+	nodes, err := parser.Parse(tokens)
+	if err != nil {
+		return nil, fmt.Errorf("prelude: %s", err)
+	}
 
-	RunFromSession(nodes, sess)
+	if _, err := RunFromSession(nodes, sess); err != nil {
+		return nil, fmt.Errorf("prelude: %s", err)
+	}
 	return sess, nil
 }
 

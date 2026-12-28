@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/danfragoso/milho/mir"
 )
@@ -16,18 +17,30 @@ var (
 	httpServers     = make(map[int64]*httpServerInstance)
 	httpServerMutex sync.RWMutex
 	nextServerID    int64 = 1
+
+	// SerializeHTTPHandlers runs Milho handlers one at a time. Scopes are
+	// per call, so handlers no longer share locals, but values such as maps
+	// are shared between requests and map-set mutates them in place, which
+	// is only safe when handlers don't overlap. Go still accepts and reads
+	// requests concurrently either way.
+	SerializeHTTPHandlers = true
+
+	// httpMaxRequestBody caps the request body a handler receives.
+	httpMaxRequestBody int64 = 10 << 20
+	errBodyTooLarge          = fmt.Errorf("request body larger than %d bytes", httpMaxRequestBody)
+	httpHandlerMutex   sync.Mutex
 )
 
 type httpServerInstance struct {
-	ID            int64
-	Port          int64
-	Server        *http.Server
-	Mux           *http.ServeMux
-	Routes        map[string]*routeHandler // method:path -> handler
-	PathHandlers  map[string]map[string]mir.Expression // path -> method -> handler
-	RegisteredPaths map[string]bool // tracks which paths are registered with mux
-	Session       *mir.Session
-	stopChan      chan struct{}
+	ID              int64
+	Port            int64
+	Server          *http.Server
+	Mux             *http.ServeMux
+	Routes          map[string]*routeHandler             // method:path -> handler
+	PathHandlers    map[string]map[string]mir.Expression // path -> method -> handler
+	RegisteredPaths map[string]bool                      // tracks which paths are registered with mux
+	Session         *mir.Session
+	stopChan        chan struct{}
 }
 
 type routeHandler struct {
@@ -38,8 +51,20 @@ type routeHandler struct {
 
 // __httpServerCreate creates a new HTTP server instance
 func __httpServerCreate(params []mir.Expression, session *mir.Session) (mir.Expression, error) {
-	if len(params) != 1 {
-		return nil, fmt.Errorf("http-server-create: expected 1 parameter (port), got %d", len(params))
+	if len(params) != 1 && len(params) != 2 {
+		return nil, fmt.Errorf("http-server-create: expected port and an optional host, got %d parameters", len(params))
+	}
+
+	host := ""
+	if len(params) == 2 {
+		hostExpr, err := evaluate(params[1], session)
+		if err != nil {
+			return nil, err
+		}
+		if hostExpr.Type() != mir.StringExpr {
+			return nil, fmt.Errorf("http-server-create: host must be a string, got %s", hostExpr.Type())
+		}
+		host = hostExpr.(*mir.StringExpression).Val
 	}
 
 	portExpr, err := evaluate(params[0], session)
@@ -59,8 +84,12 @@ func __httpServerCreate(params []mir.Expression, session *mir.Session) (mir.Expr
 
 	mux := http.NewServeMux()
 	server := &http.Server{
-		Addr:    fmt.Sprintf(":%d", port),
+		Addr:    fmt.Sprintf("%s:%d", host, port),
 		Handler: mux,
+		// A client that never finishes its headers can't hold a
+		// connection forever.
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	instance := &httpServerInstance{
@@ -177,6 +206,10 @@ func __httpServerRoute(params []mir.Expression, session *mir.Session) (mir.Expre
 			// Create request map
 			reqMap, err := createRequestMap(r)
 			if err != nil {
+				if err == errBodyTooLarge {
+					http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+					return
+				}
 				http.Error(w, fmt.Sprintf("Error creating request: %s", err), http.StatusInternalServerError)
 				return
 			}
@@ -188,12 +221,19 @@ func __httpServerRoute(params []mir.Expression, session *mir.Session) (mir.Expre
 				return
 			}
 
+			if SerializeHTTPHandlers {
+				httpHandlerMutex.Lock()
+			}
+
 			// Clone the session for this request to avoid state contamination
 			requestSession := instance.Session.Clone()
 
 			// Call the handler function
 			handlerParams := []mir.Expression{reqMap, resMap}
-			resultExpr, err := callFunction(handlerExpr.(*mir.FunctionExpression), handlerParams, requestSession)
+			resultExpr, err := callFunction(handlerExpr, handlerParams, requestSession)
+			if SerializeHTTPHandlers {
+				httpHandlerMutex.Unlock()
+			}
 			if err != nil {
 				http.Error(w, fmt.Sprintf("Handler error: %s", err), http.StatusInternalServerError)
 				return
@@ -636,10 +676,13 @@ func createRequestMap(r *http.Request) (*mir.MapExpression, error) {
 	query, _ := mir.CreateMapExpression(queryMap)
 	reqMap["query"] = query
 
-	// Body
-	bodyBytes, err := io.ReadAll(r.Body)
+	// Body, capped so one request can't exhaust memory
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, httpMaxRequestBody+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(bodyBytes)) > httpMaxRequestBody {
+		return nil, errBodyTooLarge
 	}
 	body, _ := mir.CreateStringExpression(string(bodyBytes))
 	reqMap["body"] = body
@@ -690,24 +733,18 @@ func writeResponse(w http.ResponseWriter, resMap *mir.MapExpression) {
 	}
 }
 
-func callFunction(fn *mir.FunctionExpression, params []mir.Expression, session *mir.Session) (mir.Expression, error) {
-	arity := len(params)
-	fnArity, ok := fn.Arities[arity]
-	if !ok {
-		return nil, fmt.Errorf("function %s does not support arity %d", fn.Identifier, arity)
-	}
+// callFunction runs an HTTP handler with already-built request and
+// response values. A Go panic inside it becomes an error (a 500) instead of
+// crashing the server.
+func callFunction(fn mir.Expression, params []mir.Expression, session *mir.Session) (result mir.Expression, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			err = fmt.Errorf("internal error: %v", r)
+		}
+	}()
 
-	// Create new scope for function
-	session.CallStack.Push(params)
-	defer session.CallStack.Pop()
-
-	// Bind parameters
-	for i, paramName := range fnArity.Parameters() {
-		session.AddObject(paramName, params[i])
-	}
-
-	// Evaluate function body
-	return evaluate(fnArity.Body(), session)
+	return applyCallable(fn, params, session)
 }
 
 func mapExpressionToGoMap(mapExpr *mir.MapExpression) map[string]interface{} {

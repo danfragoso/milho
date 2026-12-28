@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/danfragoso/milho/mir"
@@ -37,9 +38,12 @@ func __def(params []mir.Expression, session *mir.Session) (mir.Expression, error
 	return symbol, nil
 }
 
+// __let binds name/value pairs in a new scope and evaluates the body there.
+// Bindings are evaluated in order, so later values can use earlier names.
+// (let (x 2 y (+ x 3)) (* x y)) => 10
 func __let(params []mir.Expression, session *mir.Session) (mir.Expression, error) {
 	if len(params) != 2 {
-		return nil, fmt.Errorf("Wrong number of args '%d' passed to def", len(params))
+		return nil, fmt.Errorf("Wrong number of args '%d' passed to let, needs a binding list and a body", len(params))
 	}
 
 	firstParam := params[0]
@@ -49,7 +53,10 @@ func __let(params []mir.Expression, session *mir.Session) (mir.Expression, error
 		return nil, fmt.Errorf("Wrong number of atoms for key-value list, must be even")
 	}
 
-	var objs []*mir.Object
+	env := mir.NewEnv(session.Env)
+	letSession := session.WithEnv(env)
+	seen := map[string]bool{}
+
 	kvPairs := firstParam.(*mir.ListExpression)
 	for i := 0; i < len(kvPairs.Expressions); i += 2 {
 		key := kvPairs.Expressions[i]
@@ -58,41 +65,20 @@ func __let(params []mir.Expression, session *mir.Session) (mir.Expression, error
 		if key.Type() != mir.SymbolExpr {
 			return nil, fmt.Errorf("Key '%s' for Value '%s' must be a symbol", key.Value(), val.Value())
 		}
+		if seen[key.Value()] {
+			return nil, fmt.Errorf("Can't redeclare variables, '%s' is already defined in this let", key.Value())
+		}
+		seen[key.Value()] = true
 
-		val, err := evaluate(val, session)
+		val, err := evaluate(val, letSession)
 		if err != nil {
 			return nil, err
 		}
 
-		foundObj := mir.FindObject(objs, key.Value())
-		if foundObj != nil {
-			return nil, fmt.Errorf("Can't redeclare variables, '%s' is already defined as '%s'", key.Value(), foundObj.Value().Value())
-		}
-
-		objs = append(objs, mir.CreateObject(val, key.Value()))
+		env.Set(key.Value(), val)
 	}
 
-	secondParam := params[1]
-	switch secondParam.Type() {
-	case mir.SymbolExpr:
-		obj := mir.FindObject(objs, secondParam.Value())
-		if obj == nil {
-			fObj, err := session.FindObject(secondParam.Value())
-			if err != nil {
-				return nil, err
-			}
-
-			return fObj, nil
-		}
-
-		return obj.Value(), nil
-
-	case mir.ListExpr:
-		listExpr := secondParam.(*mir.ListExpression)
-		listExpr.AddObjects(objs...)
-	}
-
-	return evaluate(secondParam, session)
+	return evaluate(params[1], letSession)
 }
 
 func __quote(params []mir.Expression, session *mir.Session) (mir.Expression, error) {
@@ -116,43 +102,137 @@ func __type(params []mir.Expression, session *mir.Session) (mir.Expression, erro
 	return mir.CreateSymbolExpression(ev.Type().String())
 }
 
-func __fn(params []mir.Expression, session *mir.Session) (mir.Expression, error) {
-	if len(params) != 2 {
-		return nil, fmt.Errorf("Wrong number of args '%d' passed to fn, needs to be 2", len(params))
+// parseArity reads a parameter list and body into an arity. Only the last
+// parameter may be variadic (+name); it collects the remaining arguments
+// as a list bound to name.
+func parseArity(name string, paramList mir.Expression, body mir.Expression) (*mir.FnArity, error) {
+	if paramList.Type() != mir.ListExpr {
+		return nil, fmt.Errorf("%s: parameters must be a list", name)
 	}
 
-	firstParam := params[0]
-	if firstParam.Type() != mir.ListExpr {
-		return nil, fmt.Errorf("First argument of fn must be a list")
-	}
-
-	fLst := firstParam.(*mir.ListExpression)
+	items := paramList.(*mir.ListExpression).Expressions
 	var fParams []string
 	var hasVariadic bool
+	seen := map[string]bool{}
 
-	for i, lstItem := range fLst.Expressions {
-		if lstItem.Type() != mir.SymbolExpr {
-			return nil, fmt.Errorf("Every item of fn first param must be a Symbol")
+	for i, item := range items {
+		if item.Type() != mir.SymbolExpr {
+			return nil, fmt.Errorf("%s: every parameter must be a symbol, got %s", name, item.Value())
 		}
 
-		isVariadic := lstItem.Value() == "+rest"
-		if i+1 == len(fLst.Expressions) && isVariadic {
+		param := item.Value()
+		if strings.HasPrefix(param, "+") && len(param) > 1 {
+			if i+1 != len(items) {
+				return nil, fmt.Errorf("%s: only the last parameter can be variadic", name)
+			}
 			hasVariadic = true
-		} else if isVariadic {
-			return nil, fmt.Errorf("Only the last param can be a variadic")
 		}
+		if seen[strings.TrimPrefix(param, "+")] {
+			return nil, fmt.Errorf("%s: parameter %s is repeated", name, param)
+		}
+		seen[strings.TrimPrefix(param, "+")] = true
 
-		fParams = append(fParams, lstItem.Value())
+		fParams = append(fParams, param)
 	}
 
-	return mir.CreateFunctionExpression("", map[int]*mir.FnArity{
-		len(fLst.Expressions): mir.CreateFnArity(hasVariadic, params[1], fParams),
-	})
+	return mir.CreateFnArity(hasVariadic, body, fParams), nil
 }
 
+// parseArities accepts either a single (params) body pair or, for
+// multi-arity functions, a list of ((params) body) clauses.
+func parseArities(name string, forms []mir.Expression) (map[int]*mir.FnArity, error) {
+	arities := map[int]*mir.FnArity{}
+	add := func(arity *mir.FnArity) error {
+		key := len(arity.Parameters())
+		if arity.HasVariadic() {
+			key = -1
+		}
+		if arities[key] != nil {
+			if key == -1 {
+				return fmt.Errorf("%s: only one variadic body is allowed", name)
+			}
+			return fmt.Errorf("%s: two bodies take %d parameters", name, key)
+		}
+		arities[key] = arity
+		return nil
+	}
+
+	isClause := func(form mir.Expression) bool {
+		if form.Type() != mir.ListExpr {
+			return false
+		}
+		exprs := form.(*mir.ListExpression).Expressions
+		return len(exprs) == 2 && exprs[0].Type() == mir.ListExpr
+	}
+
+	multi := len(forms) > 0
+	for _, form := range forms {
+		if !isClause(form) {
+			multi = false
+			break
+		}
+	}
+	// (params) body also looks like a clause list when the body is a
+	// two-element list, so a single pair whose first form is a parameter
+	// list of symbols is read as one arity.
+	if len(forms) == 2 && forms[0].Type() == mir.ListExpr {
+		allSymbols := true
+		for _, p := range forms[0].(*mir.ListExpression).Expressions {
+			if p.Type() != mir.SymbolExpr {
+				allSymbols = false
+			}
+		}
+		if allSymbols {
+			multi = false
+		}
+	}
+
+	if multi {
+		for _, form := range forms {
+			exprs := form.(*mir.ListExpression).Expressions
+			arity, err := parseArity(name, exprs[0], exprs[1])
+			if err != nil {
+				return nil, err
+			}
+			if err := add(arity); err != nil {
+				return nil, err
+			}
+		}
+		return arities, nil
+	}
+
+	if len(forms) != 2 {
+		return nil, fmt.Errorf("%s: expected a parameter list and one body (wrap several expressions in do)", name)
+	}
+	arity, err := parseArity(name, forms[0], forms[1])
+	if err != nil {
+		return nil, err
+	}
+	if err := add(arity); err != nil {
+		return nil, err
+	}
+	return arities, nil
+}
+
+// (fn (x) body) or (fn ((x) body) ((x y) body))
+func __fn(params []mir.Expression, session *mir.Session) (mir.Expression, error) {
+	arities, err := parseArities("fn", params)
+	if err != nil {
+		return nil, err
+	}
+
+	fExp, err := mir.CreateFunctionExpression("", arities)
+	if err != nil {
+		return nil, err
+	}
+	fExp.Env = session.Env
+	return fExp, nil
+}
+
+// (defn name (x) body) or (defn name ((x) body) ((x y) body))
 func __defn(params []mir.Expression, session *mir.Session) (mir.Expression, error) {
-	if len(params) < 3 {
-		return nil, fmt.Errorf("Wrong number of args '%d' passed to defn, needs to be at least 3", len(params))
+	if len(params) < 2 {
+		return nil, fmt.Errorf("Wrong number of args '%d' passed to defn, needs a name and a body", len(params))
 	}
 
 	firstParam := params[0]
@@ -160,28 +240,16 @@ func __defn(params []mir.Expression, session *mir.Session) (mir.Expression, erro
 		return nil, fmt.Errorf("First argument of defn must be a symbol")
 	}
 
-	secondParam := params[1]
-	if secondParam.Type() != mir.ListExpr {
-		return nil, fmt.Errorf("Second argument of defn must be a list of arguments")
-	}
-
-	fLst := secondParam.(*mir.ListExpression)
-	var fParams []string
-	for _, lstItem := range fLst.Expressions {
-		if lstItem.Type() != mir.SymbolExpr {
-			return nil, fmt.Errorf("Every item of defn second param must be a Symbol")
-		}
-
-		fParams = append(fParams, lstItem.Value())
-	}
-
-	fExp, err := mir.CreateFunctionExpression(firstParam.Value(), map[int]*mir.FnArity{
-		len(fLst.Expressions): mir.CreateFnArity(false, params[2], fParams),
-	})
-
+	arities, err := parseArities("defn "+firstParam.Value(), params[1:])
 	if err != nil {
 		return nil, err
 	}
+
+	fExp, err := mir.CreateFunctionExpression(firstParam.Value(), arities)
+	if err != nil {
+		return nil, err
+	}
+	fExp.Env = session.Env
 
 	err = session.AddObject(firstParam.Value(), fExp)
 	if err != nil {
@@ -256,7 +324,10 @@ func __mapCreate(params []mir.Expression, session *mir.Session) (mir.Expression,
 			return nil, fmt.Errorf("First item of list passed to mapCreate must be a symbol")
 		}
 
-		value, _ := evaluate(lst.Expressions[1], session)
+		value, err := evaluate(lst.Expressions[1], session)
+		if err != nil {
+			return nil, err
+		}
 		exprMap[lst.Expressions[0].Value()] = value
 	}
 
@@ -268,19 +339,29 @@ func __mapSet(params []mir.Expression, session *mir.Session) (mir.Expression, er
 		return nil, fmt.Errorf("Wrong number of args '%d' passed to mapSet, needs to be 3", len(params))
 	}
 
-	mapExpr, _ := evaluate(params[0], session)
+	mapExpr, err := evaluate(params[0], session)
+	if err != nil {
+		return nil, err
+	}
 	if mapExpr.Type() != mir.MapExpr {
 		return nil, fmt.Errorf("First argument of mapSet must be a map")
 	}
 
-	keyExpr, _ := evaluate(params[1], session)
-	if keyExpr.Type() != mir.SymbolExpr {
-		return nil, fmt.Errorf("Second argument of mapSet must be a symbol")
+	keyExpr, err := evaluate(params[1], session)
+	if err != nil {
+		return nil, err
+	}
+	key, err := mapKey(keyExpr)
+	if err != nil {
+		return nil, fmt.Errorf("Second argument of mapSet %s", err)
 	}
 
-	valueExpr, _ := evaluate(params[2], session)
+	valueExpr, err := evaluate(params[2], session)
+	if err != nil {
+		return nil, err
+	}
 
-	mapExpr.(*mir.MapExpression).Values[keyExpr.Value()] = valueExpr
+	mapExpr.(*mir.MapExpression).Values[key] = valueExpr
 
 	return mapExpr, nil
 }
@@ -290,17 +371,28 @@ func __mapGet(params []mir.Expression, session *mir.Session) (mir.Expression, er
 		return nil, fmt.Errorf("Wrong number of args '%d' passed to mapGet, needs to be 2", len(params))
 	}
 
-	mapExpr, _ := evaluate(params[0], session)
+	mapExpr, err := evaluate(params[0], session)
+	if err != nil {
+		return nil, err
+	}
 	if mapExpr.Type() != mir.MapExpr {
 		return nil, fmt.Errorf("First argument of mapGet must be a map")
 	}
 
-	keyExpr, _ := evaluate(params[1], session)
-	if keyExpr.Type() != mir.SymbolExpr {
-		return nil, fmt.Errorf("Second argument of mapGet must be a symbol")
+	keyExpr, err := evaluate(params[1], session)
+	if err != nil {
+		return nil, err
+	}
+	key, err := mapKey(keyExpr)
+	if err != nil {
+		return nil, fmt.Errorf("Second argument of mapGet %s", err)
 	}
 
-	return mapExpr.(*mir.MapExpression).Values[keyExpr.Value()], nil
+	value, ok := mapExpr.(*mir.MapExpression).Values[key]
+	if !ok || value == nil {
+		return mir.CreateNilExpression()
+	}
+	return value, nil
 }
 
 func __mapDelete(params []mir.Expression, session *mir.Session) (mir.Expression, error) {
@@ -308,17 +400,24 @@ func __mapDelete(params []mir.Expression, session *mir.Session) (mir.Expression,
 		return nil, fmt.Errorf("Wrong number of args '%d' passed to mapDelete, needs to be 2", len(params))
 	}
 
-	mapExpr, _ := evaluate(params[0], session)
+	mapExpr, err := evaluate(params[0], session)
+	if err != nil {
+		return nil, err
+	}
 	if mapExpr.Type() != mir.MapExpr {
 		return nil, fmt.Errorf("First argument of mapDelete must be a map")
 	}
 
-	keyExpr, _ := evaluate(params[1], session)
-	if keyExpr.Type() != mir.SymbolExpr {
-		return nil, fmt.Errorf("Second argument of mapDelete must be a symbol")
+	keyExpr, err := evaluate(params[1], session)
+	if err != nil {
+		return nil, err
+	}
+	key, err := mapKey(keyExpr)
+	if err != nil {
+		return nil, fmt.Errorf("Second argument of mapDelete %s", err)
 	}
 
-	delete(mapExpr.(*mir.MapExpression).Values, keyExpr.Value())
+	delete(mapExpr.(*mir.MapExpression).Values, key)
 
 	return mapExpr, nil
 }
@@ -328,7 +427,10 @@ func __mapFromJSON(params []mir.Expression, session *mir.Session) (mir.Expressio
 		return nil, fmt.Errorf("Wrong number of args '%d' passed to mapFromJSON, needs to be 1", len(params))
 	}
 
-	jsonExpr, _ := evaluate(params[0], session)
+	jsonExpr, err := evaluate(params[0], session)
+	if err != nil {
+		return nil, err
+	}
 	if jsonExpr.Type() != mir.StringExpr {
 		return nil, fmt.Errorf("First argument of mapFromJSON must be a string")
 	}
@@ -336,9 +438,10 @@ func __mapFromJSON(params []mir.Expression, session *mir.Session) (mir.Expressio
 	jsonValue := jsonExpr.(*mir.StringExpression).Val
 
 	var mp interface{}
-	err := json.Unmarshal([]byte(jsonValue), &mp)
-	if err != nil {
-		return nil, err
+	decoder := json.NewDecoder(strings.NewReader(jsonValue))
+	decoder.UseNumber()
+	if err := decoder.Decode(&mp); err != nil {
+		return nil, fmt.Errorf("map-from-json: %s", err)
 	}
 
 	return resolveExprFromJSON(mp)
@@ -350,8 +453,16 @@ func resolveExprFromJSON(mp interface{}) (mir.Expression, error) {
 	case string:
 		expr, _ = mir.CreateStringExpression(mp)
 
-	case float64:
-		expr, _ = mir.CreateNumberExpression(int64(mp), 1)
+	case json.Number:
+		// Exact: 1.5 becomes 3/2
+		number, err := mir.ParseNumber(mp.String())
+		if err != nil {
+			return nil, fmt.Errorf("map-from-json: %s", err)
+		}
+		expr = number
+
+	case nil:
+		expr, _ = mir.CreateNilExpression()
 
 	case bool:
 		expr, _ = mir.CreateBooleanExpression(mp)
@@ -387,7 +498,10 @@ func __mapKeys(params []mir.Expression, session *mir.Session) (mir.Expression, e
 		return nil, fmt.Errorf("Wrong number of args '%d' passed to mapKeys, needs to be 1", len(params))
 	}
 
-	mapExpr, _ := evaluate(params[0], session)
+	mapExpr, err := evaluate(params[0], session)
+	if err != nil {
+		return nil, err
+	}
 	if mapExpr.Type() != mir.MapExpr {
 		return nil, fmt.Errorf("First argument of mapKeys must be a map")
 	}
@@ -399,4 +513,15 @@ func __mapKeys(params []mir.Expression, session *mir.Session) (mir.Expression, e
 	}
 
 	return mir.CreateListExpression(keys...)
+}
+
+// mapKey accepts a symbol (the original form) or a string as a map key.
+func mapKey(keyExpr mir.Expression) (string, error) {
+	switch keyExpr.Type() {
+	case mir.SymbolExpr:
+		return keyExpr.Value(), nil
+	case mir.StringExpr:
+		return keyExpr.(*mir.StringExpression).Val, nil
+	}
+	return "", fmt.Errorf("must be a symbol or a string")
 }

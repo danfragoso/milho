@@ -2,7 +2,9 @@
 ; Implements Pizzaria Protocol - backslash-r delimited commands
 
 ; Connection settings
-(def kv-host "localhost")
+; 127.0.0.1, not localhost: localhost resolves to ::1 first, pizzakv listens on
+; IPv4 only, and every connection then pays for a failed IPv6 attempt.
+(def kv-host "127.0.0.1")
 (def kv-port 8085)
 
 ; Helper: Execute a command with a fresh connection

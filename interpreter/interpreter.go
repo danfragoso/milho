@@ -28,7 +28,7 @@ func RunFromSession(nodes []*parser.Node, session *mir.Session) ([]mir.Expressio
 
 	var evaluatedExpressions []mir.Expression
 	for _, expr := range expressions {
-		evaluated, err := evaluate(expr, session)
+		evaluated, err := safeEvaluate(expr, session)
 		if err != nil {
 			stackTrace := session.CallStack.ToString(err)
 			session.CallStack = &mir.CallStack{}
@@ -68,7 +68,7 @@ func Run(nodes []*parser.Node) ([]mir.Expression, error) {
 
 	var evaluatedExpressions []mir.Expression
 	for _, expr := range expressions {
-		evaluated, err := evaluate(expr, session)
+		evaluated, err := safeEvaluate(expr, session)
 		if err != nil {
 			stackTrace := session.CallStack.ToString(err)
 			session.CallStack = &mir.CallStack{}
@@ -79,4 +79,16 @@ func Run(nodes []*parser.Node) ([]mir.Expression, error) {
 	}
 
 	return evaluatedExpressions, nil
+}
+
+// safeEvaluate turns a Go panic inside a built-in into a Milho error, so a
+// bug in one expression can't take the whole process down.
+func safeEvaluate(expr mir.Expression, session *mir.Session) (result mir.Expression, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			err = fmt.Errorf("internal error: %v", r)
+		}
+	}()
+	return evaluate(expr, session)
 }

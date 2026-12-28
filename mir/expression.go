@@ -3,7 +3,9 @@ package mir
 import (
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -81,13 +83,20 @@ func (e *MapExpression) Type() ExpressionType {
 	return MapExpr
 }
 
+// Value lists the entries sorted by key, so printing and = are stable.
 func (e *MapExpression) Value() string {
-	mapValues := "{"
-	for k, v := range e.Values {
-		mapValues += fmt.Sprintf("%s %s ", k, v.Value())
+	keys := make([]string, 0, len(e.Values))
+	for k := range e.Values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s %s", k, e.Values[k].Value()))
 	}
 
-	return strings.Trim(mapValues, " ") + "}"
+	return "{" + strings.Join(parts, " ") + "}"
 }
 
 func (e *MapExpression) Parent() Expression {
@@ -155,33 +164,18 @@ func (e *NumberExpression) setParent(parent Expression) {
 }
 
 // List Expression
+// CreateListExpression wraps expressions in a list. It does not touch the
+// expressions themselves: values are shared between lists and goroutines,
+// so they must not be mutated.
 func CreateListExpression(expressions ...Expression) (*ListExpression, error) {
-	listExpression := &ListExpression{
-		Objects:     make(map[string]*Object),
+	return &ListExpression{
 		Expressions: expressions,
-	}
-
-	for _, expr := range listExpression.Expressions {
-		expr.setParent(listExpression)
-	}
-
-	return listExpression, nil
+	}, nil
 }
 
 type ListExpression struct {
 	ParentExpr  Expression
 	Expressions []Expression
-	Objects     map[string]*Object
-}
-
-func (e *ListExpression) AddObjects(objects ...*Object) {
-	for _, obj := range objects {
-		e.Objects[obj.identifier] = obj
-	}
-}
-
-func (e *ListExpression) FindObject(identifier string) *Object {
-	return e.Objects[identifier]
 }
 
 func (e *ListExpression) Type() ExpressionType {
@@ -302,8 +296,14 @@ func (e *BooleanExpression) setParent(parent Expression) {
 
 func CreateFunctionExpression(identifier string, arities map[int]*FnArity) (*FunctionExpression, error) {
 	fExpr := &FunctionExpression{
-		Arities: arities,
-		Objects: make(map[string]Expression),
+		Arities: map[int]*FnArity{},
+	}
+	for count, arity := range arities {
+		if arity.hasVariadic {
+			fExpr.Variadic = arity
+		} else {
+			fExpr.Arities[count] = arity
+		}
 	}
 
 	if identifier == "" {
@@ -318,8 +318,14 @@ type FunctionExpression struct {
 	ParentExpr Expression
 	Identifier string
 
-	Arities map[int]*FnArity
-	Objects map[string]Expression
+	// Arities holds one body per fixed parameter count; Variadic, if set,
+	// takes any call with at least its fixed parameters.
+	Arities  map[int]*FnArity
+	Variadic *FnArity
+
+	// Env is the scope the function was created in (its closure), nil for
+	// functions created at the top level.
+	Env *Env
 }
 
 type FnArity struct {
@@ -452,21 +458,59 @@ func (e *SocketExpression) setParent(parent Expression) {
 }
 
 // String Expression
-func CreateStringExpression(value string) (*StringExpression, error) {
-	// @TODO: Also unescape unicode points
-	unescapedString := strings.ReplaceAll(value, "\\a", "\a")
-	unescapedString = strings.ReplaceAll(unescapedString, "\\b", "\b")
-	unescapedString = strings.ReplaceAll(unescapedString, "\\f", "\f")
-	unescapedString = strings.ReplaceAll(unescapedString, "\\n", "\n")
-	unescapedString = strings.ReplaceAll(unescapedString, "\\r", "\r")
-	unescapedString = strings.ReplaceAll(unescapedString, "\\t", "\t")
-	unescapedString = strings.ReplaceAll(unescapedString, "\\v", "\v")
-	unescapedString = strings.ReplaceAll(unescapedString, "\\\"", "\"")
-	unescapedString = strings.ReplaceAll(unescapedString, "\\\\", "\\")
 
+// CreateStringExpression wraps value as is. Escape sequences are only
+// processed once, when a string literal is read from source (see
+// UnescapeStringLiteral), so data passing through string functions is never
+// changed behind the program's back.
+func CreateStringExpression(value string) (*StringExpression, error) {
 	return &StringExpression{
-		Val: unescapedString,
+		Val: value,
 	}, nil
+}
+
+// UnescapeStringLiteral processes the escapes of a string literal's body in
+// a single left-to-right pass: \n \t \r \a \b \f \v \" and \\. Any other
+// backslash is kept as written.
+func UnescapeStringLiteral(raw string) string {
+	if !strings.Contains(raw, "\\") {
+		return raw
+	}
+
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c != '\\' || i+1 == len(raw) {
+			b.WriteByte(c)
+			continue
+		}
+
+		i++
+		switch raw[i] {
+		case 'n':
+			b.WriteByte('\n')
+		case 't':
+			b.WriteByte('\t')
+		case 'r':
+			b.WriteByte('\r')
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
+		case 'f':
+			b.WriteByte('\f')
+		case 'v':
+			b.WriteByte('\v')
+		case '"':
+			b.WriteByte('"')
+		case '\\':
+			b.WriteByte('\\')
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(raw[i])
+		}
+	}
+	return b.String()
 }
 
 type StringExpression struct {
@@ -478,9 +522,16 @@ func (e *StringExpression) Type() ExpressionType {
 	return StringExpr
 }
 
+// Value is the string as a Milho literal, quoted and escaped, so it reads
+// back as the same string. Use Val for the contents.
 func (e *StringExpression) Value() string {
-	return fmt.Sprintf("\"%s\"", e.Val)
+	return `"` + stringLiteralEscaper.Replace(e.Val) + `"`
 }
+
+var stringLiteralEscaper = strings.NewReplacer(
+	"\\", "\\\\", "\"", "\\\"", "\n", "\\n", "\t", "\\t", "\r", "\\r",
+	"\a", "\\a", "\b", "\\b", "\f", "\\f", "\v", "\\v",
+)
 
 func (e *StringExpression) Parent() Expression {
 	return e.ParentExpr
@@ -527,7 +578,7 @@ func GenerateMIR(node *parser.Node) (Expression, error) {
 		return CreateSymbolExpression(node.Identifier)
 
 	case parser.String:
-		return CreateStringExpression(node.Identifier)
+		return CreateStringExpression(UnescapeStringLiteral(node.Identifier))
 
 	case parser.Boolean:
 		if node.Identifier == "True" {
@@ -541,35 +592,23 @@ func GenerateMIR(node *parser.Node) (Expression, error) {
 		return CreateByteExpression(b[0])
 
 	case parser.Number:
-		numberStr := strings.Split(node.Identifier, "/")
-
-		numerator := int64(0)
-		denominator := int64(1)
-
-		numerator, _ = strconv.ParseInt(numberStr[0], 10, 64)
-		if len(numberStr) == 2 {
-			denominator, _ = strconv.ParseInt(numberStr[1], 10, 64)
-
-			numerator, denominator = simplifyFraction(numerator, denominator)
-		}
-
-		return CreateNumberExpression(numerator, denominator)
+		return ParseNumber(node.Identifier)
 	}
 
 	return CreateListExpression(expressions...)
 }
 
-func simplifyFraction(numerator, denominator int64) (int64, int64) {
-	divider := gcd(numerator, denominator)
-	return numerator / divider, denominator / divider
-}
-
-func gcd(a, b int64) int64 {
-	for b != 0 {
-		a, b = b, a%b
+// ParseNumber reads a whole number (42, -7), a fraction (1/3, -2/4) or a
+// decimal (1.5, from JSON), always reduced with a positive denominator.
+func ParseNumber(text string) (*NumberExpression, error) {
+	r, ok := new(big.Rat).SetString(text)
+	if !ok {
+		return nil, fmt.Errorf("invalid number %q", text)
 	}
-
-	return a
+	if !r.Num().IsInt64() || !r.Denom().IsInt64() {
+		return nil, fmt.Errorf("number %s does not fit in 64 bits", text)
+	}
+	return CreateNumberExpression(r.Num().Int64(), r.Denom().Int64())
 }
 
 func PrintExpr(e Expression) {

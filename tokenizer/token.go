@@ -53,7 +53,12 @@ func generateToken(rawToken string, line uint64, column uint64) (*Token, error) 
 	case Invalid:
 		return nil, fmt.Errorf("invalid token '%s'", rawToken)
 	case String:
-		rawToken = strings.ReplaceAll(rawToken[1:len(rawToken)-1], "\\\"", "\"")
+		// The body is kept as written; escapes are processed when the
+		// literal becomes a value (mir.UnescapeStringLiteral).
+		if len(rawToken) < 2 || rawToken[len(rawToken)-1] != '"' {
+			return nil, fmt.Errorf("malformed string %s", rawToken)
+		}
+		rawToken = rawToken[1 : len(rawToken)-1]
 	}
 
 	return &Token{

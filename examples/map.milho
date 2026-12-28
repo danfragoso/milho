@@ -19,7 +19,7 @@
 
 
 (defn isMemeTooOld (m)
-  (if (< (map-get m year) 2000)
+  (if (< (map-get m 'year) 2000)
     True False))
 
 (def favMeme

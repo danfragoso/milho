@@ -19,49 +19,16 @@ func evaluate(expr mir.Expression, session *mir.Session) (mir.Expression, error)
 	return expr, nil
 }
 
-func findExprObject(expr mir.Expression, identifier string) *mir.Object {
-	if expr.Parent() == nil {
-		return nil
-	}
-
-	if expr.Parent().Type() == mir.ListExpr {
-		lst := expr.Parent().(*mir.ListExpression)
-		obj := lst.FindObject(identifier)
-		if obj != nil {
-			return obj
-		}
-
-		return findExprObject(expr.Parent(), identifier)
-	}
-
-	return nil
-}
-
+// evaluateSymbol resolves a symbol in the current scope chain and the
+// globals. An unknown symbol is an error; quote it ('name) to use a symbol
+// as a value.
 func evaluateSymbol(expr mir.Expression, session *mir.Session) (mir.Expression, error) {
 	symbol := expr.(*mir.SymbolExpression)
 	if strings.HasPrefix(symbol.Identifier, "#!/") && strings.HasSuffix(symbol.Identifier, "milho") {
 		return mir.CreateNilExpression()
 	}
 
-	// Check expression-local scope FIRST (function parameters, local bindings)
-	nObj := findExprObject(expr, symbol.Identifier)
-	if nObj != nil {
-		return nObj.Value(), nil
-	}
-
-	// Then check session scope (global definitions)
-	obj, err := session.FindObject(symbol.Identifier)
-	if err != nil {
-		/*
-			Intead of breaking when a symbol is not found, just return the symbol itself
-			and let the caller error out if a symbol is not expected.
-			This may solve the problem of using a symbol that is not a variable
-			and not knowing when to use 'sym vs sym.
-		*/
-		return symbol, nil
-	}
-
-	return obj, nil
+	return session.FindObject(symbol.Identifier)
 }
 
 func evaluateList(expr mir.Expression, session *mir.Session) (mir.Expression, error) {
@@ -70,32 +37,21 @@ func evaluateList(expr mir.Expression, session *mir.Session) (mir.Expression, er
 		return mir.CreateNilExpression()
 	}
 
-	firstExpr := expressions[0]
-	if firstExpr.Type() == mir.ListExpr {
-		var err error
-		firstExpr, err = evaluate(firstExpr, session)
-		if err != nil {
-			return nil, err
-		}
+	callee, err := evaluate(expressions[0], session)
+	if err != nil {
+		return nil, err
 	}
 
-	var obj mir.Expression
-	var err error
-	if firstExpr.Type() != mir.FunctionExpr {
-		obj, err = session.FindObject(firstExpr.Value())
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	var result mir.Expression
 	session.CallStack.Push(expressions)
 
-	switch obj.Type() {
+	var result mir.Expression
+	switch callee.Type() {
 	case mir.BuiltInExpr:
-		result, err = obj.(*mir.BuiltInExpression).Function(expressions[1:], session)
+		result, err = callee.(*mir.BuiltInExpression).Function(expressions[1:], session)
 	case mir.FunctionExpr:
-		result, err = evaluateUserFunction(obj.(*mir.FunctionExpression), expressions[1:], session)
+		result, err = evaluateUserFunction(callee.(*mir.FunctionExpression), expressions[1:], session)
+	default:
+		err = fmt.Errorf("%s is a %s, not a function", expressions[0].Value(), callee.Type())
 	}
 
 	if err != nil {
@@ -106,60 +62,87 @@ func evaluateList(expr mir.Expression, session *mir.Session) (mir.Expression, er
 	return result, nil
 }
 
+// evaluateUserFunction calls fn with unevaluated argument expressions, which
+// are evaluated in the caller's scope.
 func evaluateUserFunction(fn *mir.FunctionExpression, params []mir.Expression, session *mir.Session) (mir.Expression, error) {
-	arity := fn.Arities[len(params)]
+	args := make([]mir.Expression, len(params))
+	for i, param := range params {
+		value, err := evaluate(param, session)
+		if err != nil {
+			return nil, err
+		}
+		args[i] = value
+	}
+
+	return applyFunction(fn, args, session)
+}
+
+// applyFunction calls fn with argument values that are already evaluated.
+// The body runs in a fresh scope whose parent is the function's closure.
+func applyFunction(fn *mir.FunctionExpression, args []mir.Expression, session *mir.Session) (mir.Expression, error) {
+	arity := fn.Arities[len(args)]
+	if arity == nil && fn.Variadic != nil && len(args) >= len(fn.Variadic.Parameters())-1 {
+		arity = fn.Variadic
+	}
 	if arity == nil {
-		var sArity *mir.FnArity
-		for _, arity := range fn.Arities {
-			if arity.HasVariadic() {
-				sArity = arity
-			}
-		}
-
-		if sArity == nil {
-			return nil, fmt.Errorf("Wrong number of args passed to function %s", fn.Value())
-		}
-
-		arity = sArity
+		return nil, fmt.Errorf("Wrong number of args (%d) passed to function %s", len(args), fn.Value())
 	}
 
-	var objs []*mir.Object
-	for i, fnParam := range arity.Parameters() {
-		if arity.HasVariadic() && i+1 == len(arity.Parameters()) {
-			paramList, err := mir.CreateListExpression(params[i:]...)
+	env := mir.NewEnv(fn.Env)
+	parameters := arity.Parameters()
+	for i, name := range parameters {
+		if arity.HasVariadic() && i == len(parameters)-1 {
+			rest, err := mir.CreateListExpression(args[i:]...)
 			if err != nil {
 				return nil, err
 			}
-
-			objs = append(objs, mir.CreateObject(paramList, fnParam))
-		} else {
-			value, err := evaluate(params[i], session)
-			if err != nil {
-				return nil, err
-			}
-
-			objs = append(objs, mir.CreateObject(value, fnParam))
+			// Bound as both rest and +rest: lang.md uses the bare name,
+			// older code the prefixed one.
+			env.Set(strings.TrimPrefix(name, "+"), rest)
+			env.Set(name, rest)
+			break
 		}
+		env.Set(name, args[i])
 	}
 
-	switch arity.Body().Type() {
-	case mir.SymbolExpr:
-		obj := mir.FindObject(objs, arity.Body().Value())
-		if obj == nil {
-			fObj, err := session.FindObject(arity.Body().Value())
-			if err != nil {
-				return nil, err
-			}
+	return evaluate(arity.Body(), session.WithEnv(env))
+}
 
-			return fObj, nil
+// applyCallable calls a user function or a built-in with argument values.
+// Built-ins evaluate their parameters, so each value is quoted to reach
+// them unchanged (a list value must not run as a call).
+func applyCallable(callee mir.Expression, args []mir.Expression, session *mir.Session) (mir.Expression, error) {
+	switch callee.Type() {
+	case mir.FunctionExpr:
+		return applyFunction(callee.(*mir.FunctionExpression), args, session)
+	case mir.BuiltInExpr:
+		quoted := make([]mir.Expression, len(args))
+		for i, arg := range args {
+			quoted[i] = quoteValue(arg)
 		}
-
-		return obj.Value(), nil
-
-	case mir.ListExpr:
-		listExpr := arity.Body().(*mir.ListExpression)
-		listExpr.AddObjects(objs...)
+		return callee.(*mir.BuiltInExpression).Function(quoted, session)
 	}
+	return nil, fmt.Errorf("%s is a %s, not a function", callee.Value(), callee.Type())
+}
 
-	return evaluate(arity.Body(), session)
+var quoteSymbol = &mir.SymbolExpression{Identifier: ".__quote"}
+
+func quoteValue(value mir.Expression) mir.Expression {
+	switch value.Type() {
+	case mir.ListExpr, mir.SymbolExpr:
+		list, _ := mir.CreateListExpression(quoteSymbol, value)
+		return list
+	}
+	return value
+}
+
+func evalCallable(name string, param mir.Expression, session *mir.Session) (mir.Expression, error) {
+	fn, err := evaluate(param, session)
+	if err != nil {
+		return nil, err
+	}
+	if fn.Type() != mir.BuiltInExpr && fn.Type() != mir.FunctionExpr {
+		return nil, fmt.Errorf("%s: expected a function, got %s", name, fn.Type())
+	}
+	return fn, nil
 }

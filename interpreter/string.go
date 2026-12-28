@@ -3,8 +3,10 @@ package interpreter
 import (
 	"fmt"
 	"math/rand"
+	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/danfragoso/milho/mir"
 )
@@ -51,9 +53,13 @@ func __split(params []mir.Expression, session *mir.Session) (mir.Expression, err
 		return nil, fmt.Errorf("split: expected second parameter to be a string, got %s", str.Type())
 	}
 
+	if sep.Type() != mir.StringExpr {
+		return nil, fmt.Errorf("split: expected second parameter to be a string, got %s", sep.Type())
+	}
+
 	exprs := []mir.Expression{}
-	strValue := strings.Trim(str.Value(), "\"")
-	sepValue := strings.Trim(sep.Value(), "\"")
+	strValue := str.(*mir.StringExpression).Val
+	sepValue := sep.(*mir.StringExpression).Val
 
 	strs := strings.Split(strValue, sepValue)
 	for _, st := range strs {
@@ -100,7 +106,7 @@ func __join(params []mir.Expression, session *mir.Session) (mir.Expression, erro
 		return nil, fmt.Errorf("join: expected second parameter to be a string, got %s", sep.Type())
 	}
 
-	sepValue := strings.Trim(sep.Value(), "\"")
+	sepValue := sep.(*mir.StringExpression).Val
 	return mir.CreateStringExpression(strings.Join(strList, sepValue))
 }
 
@@ -170,7 +176,8 @@ func __substring(params []mir.Expression, session *mir.Session) (mir.Expression,
 		return nil, fmt.Errorf("substring: second parameter must be a number, got %s", startExpr.Type())
 	}
 
-	str := strExpr.(*mir.StringExpression).Val
+	// Indexes count characters (runes), like len and index-of
+	str := []rune(strExpr.(*mir.StringExpression).Val)
 	start := int(startExpr.(*mir.NumberExpression).Numerator)
 
 	// Handle negative indices
@@ -183,7 +190,7 @@ func __substring(params []mir.Expression, session *mir.Session) (mir.Expression,
 
 	// If no end parameter, return from start to end of string
 	if len(params) == 2 {
-		return mir.CreateStringExpression(str[start:])
+		return mir.CreateStringExpression(string(str[start:]))
 	}
 
 	// With end parameter
@@ -207,7 +214,7 @@ func __substring(params []mir.Expression, session *mir.Session) (mir.Expression,
 		end = start
 	}
 
-	return mir.CreateStringExpression(str[start:end])
+	return mir.CreateStringExpression(string(str[start:end]))
 }
 
 // __replace replaces all occurrences of a substring with another
@@ -280,7 +287,11 @@ func __indexOf(params []mir.Expression, session *mir.Session) (mir.Expression, e
 	str := strExpr.(*mir.StringExpression).Val
 	substr := substrExpr.(*mir.StringExpression).Val
 
+	// A character (rune) index, -1 when not found
 	index := strings.Index(str, substr)
+	if index > 0 {
+		index = utf8.RuneCountInString(str[:index])
+	}
 	return mir.CreateNumberExpression(int64(index), 1)
 }
 
@@ -313,4 +324,23 @@ func __contains(params []mir.Expression, session *mir.Session) (mir.Expression, 
 	substr := substrExpr.(*mir.StringExpression).Val
 
 	return mir.CreateBooleanExpression(strings.Contains(str, substr))
+}
+
+// (getenv "NAME") => the variable's value, Nil when it is not set
+func __getenv(params []mir.Expression, session *mir.Session) (mir.Expression, error) {
+	if len(params) != 1 {
+		return nil, fmt.Errorf("getenv: expected 1 parameter, got %d", len(params))
+	}
+	name, err := evaluate(params[0], session)
+	if err != nil {
+		return nil, err
+	}
+	if name.Type() != mir.StringExpr {
+		return nil, fmt.Errorf("getenv: expected a string, got %s", name.Type())
+	}
+	value, ok := os.LookupEnv(name.(*mir.StringExpression).Val)
+	if !ok {
+		return mir.CreateNilExpression()
+	}
+	return mir.CreateStringExpression(value)
 }

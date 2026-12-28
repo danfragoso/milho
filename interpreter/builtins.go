@@ -14,11 +14,16 @@ func init() {
 		".__do":    {"do", __do},
 		".__eval":  {"Eval", __eval},
 
-		".__add": {"Add", __add},
-		".__mul": {"Mul", __mul},
-		".__sub": {"Sub", __sub},
-		".__div": {"Div", __div},
-		".__lt":  {"Lt", __lt},
+		".__add":  {"Add", __add},
+		".__mul":  {"Mul", __mul},
+		".__sub":  {"Sub", __sub},
+		".__div":  {"Div", __div},
+		".__lt":   {"Lt", __lt},
+		".__gt":   {"Gt", __gt},
+		".__le":   {"Le", __le},
+		".__ge":   {"Ge", __ge},
+		".__quot": {"Quot (a:Number b:Number) -> Number", __quot},
+		".__rem":  {"Rem (a:Number b:Number) -> Number", __rem},
 
 		".__eq":     {"Eq", __eq},
 		".__negate": {"Negate", __negate},
@@ -32,9 +37,13 @@ func init() {
 		".__print":   {"Print", __print},
 		".__println": {"Println", __println},
 
-		".__list": {"List () -> Nil", __list},
-		".__cons": {"Cons", __cons},
-		".__map":  {"Map", __map},
+		".__list":    {"List (?items:...) -> List", __list},
+		".__symbols": {"Symbols () -> Nil", __symbols},
+		".__filter":  {"Filter (list:List fn:Function) -> List", __filter},
+		".__reduce":  {"Reduce (list:List fn:Function init:Any) -> Any", __reduce},
+		".__len":     {"Len (value:String|List|Map) -> Number", __len},
+		".__cons":    {"Cons", __cons},
+		".__map":     {"Map", __map},
 
 		".__split":         {"Split", __split},
 		".__join":          {"Join (stringList:(String) joiner:String) -> String", __join},
@@ -44,6 +53,7 @@ func init() {
 		".__substring":     {"Substring (str:String start:Number ?end:Number) -> String", __substring},
 		".__replace":       {"Replace (str:String old:String new:String) -> String", __replace},
 		".__index-of":      {"IndexOf (str:String substr:String) -> Number", __indexOf},
+		".__getenv":        {"Getenv (name:String) -> String|Nil", __getenv},
 		".__contains":      {"Contains (str:String substr:String) -> Boolean", __contains},
 
 		".__exec": {"Exec (command:String ?params:...String) -> String", __exec},
@@ -71,7 +81,7 @@ func init() {
 		".__read":  {"Read (path:String) -> String", __read},
 		".__match": {"Match (value:Any pattern:Any) -> Any", __match},
 
-		".__http-server-create":      {"HttpServerCreate (port:Number) -> Number", __httpServerCreate},
+		".__http-server-create":      {"HttpServerCreate (port:Number ?host:String) -> Number", __httpServerCreate},
 		".__http-server-route":       {"HttpServerRoute (serverID:Number method:String path:String handler:Function) -> Nil", __httpServerRoute},
 		".__http-server-start":       {"HttpServerStart (serverID:Number) -> Nil", __httpServerStart},
 		".__http-server-start-async": {"HttpServerStartAsync (serverID:Number) -> Nil", __httpServerStartAsync},
@@ -88,6 +98,15 @@ func init() {
 		".__http-response-body":   {"HttpResponseBody (response:Map body:String) -> Map", __httpResponseBody},
 		".__http-response-json":   {"HttpResponseJson (response:Map jsonData:String|Map) -> Map", __httpResponseJson},
 
+		".__url-decode":   {"UrlDecode (str:String) -> String", __urlDecode},
+		".__url-encode":   {"UrlEncode (str:String) -> String", __urlEncode},
+		".__random-token": {"RandomToken (bytes:Number) -> String", __randomToken},
+		".__http-fetch":   {"HttpFetch (method:String url:String ?body:String ?headers:...String) -> Map", __httpFetch},
+		".__hmac-sha256":  {"HmacSha256 (key:String message:String) -> String", __hmacSha256},
+		".__secure-equal": {"SecureEqual (a:String b:String) -> Boolean", __secureEqual},
+		".__to-number":    {"ToNumber (str:String) -> Number|Nil", __toNumber},
+		".__geoip-lookup": {"GeoipLookup (dbPath:String ip:String) -> Map|Nil", __geoipLookup},
+
 		".__tcp-connect":   {"TcpConnect (host:String port:Number) -> Number", __tcpConnect},
 		".__tcp-write":     {"TcpWrite (socketID:Number data:String) -> Nil", __tcpWrite},
 		".__tcp-read":      {"TcpRead (socketID:Number ?delimiter:String) -> String", __tcpRead},
@@ -101,6 +120,7 @@ var builtinInjector = `
 	(def let .__let) (def fn .__fn) (def time .__time) (def do .__do)
 
 	(def + .__add) (def * .__mul) (def - .__sub) (def / .__div) (def < .__lt)
+	(def > .__gt) (def <= .__le) (def >= .__ge) (def quot .__quot) (def rem .__rem)
 
 	(def = .__eq) (def ! .__negate) (def if .__if) (def map .__map)
 
@@ -132,6 +152,11 @@ var builtinInjector = `
 	(def Nil ())
 
 	(def list .__list)
+	(def symbols .__symbols)
+	(def filter .__filter)
+	(def reduce .__reduce)
+	(def len .__len)
+	(def getenv .__getenv)
 
 	(def split .__split)
 	(def join .__join)
@@ -171,6 +196,15 @@ var builtinInjector = `
 	(def tcp-read .__tcp-read)
 	(def tcp-read-line .__tcp-read-line)
 	(def tcp-close .__tcp-close)
+
+	(def url-decode .__url-decode)
+	(def url-encode .__url-encode)
+	(def random-token .__random-token)
+	(def http-fetch .__http-fetch)
+	(def geoip-lookup .__geoip-lookup)
+	(def hmac-sha256 .__hmac-sha256)
+	(def secure-equal .__secure-equal)
+	(def to-number .__to-number)
 `
 var functionInjector = `
 (defn Number? (n)
@@ -180,7 +214,7 @@ var functionInjector = `
 	(= (type n) 'String))
 
 (defn Bool? (n)
-	(= (type n) 'Bool))
+	(= (type n) 'Boolean))
 
 (defn Symbol? (n)
 	(= (type n) 'Symbol))

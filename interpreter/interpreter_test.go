@@ -378,7 +378,7 @@ func Test_cmp(t *testing.T) {
 		t.Errorf("Wrong expression value, expected false got true")
 	}
 
-	src = "(= 20 20 20 ddefn)"
+	src = "(= 20 20 20 (quote ddefn))"
 	fmt.Println(src)
 	tokens, err = tokenizer.Tokenize(src)
 	if err != nil {
@@ -434,7 +434,7 @@ func Test_cmp(t *testing.T) {
 		t.Errorf("Wrong expression value, expected true got false")
 	}
 
-	src = "(= 20 20 20 vinte)"
+	src = "(= 20 20 20 (quote vinte))"
 	fmt.Println(src)
 	tokens, err = tokenizer.Tokenize(src)
 	if err != nil {

@@ -29,7 +29,7 @@ func __eq(params []mir.Expression, session *mir.Session) (mir.Expression, error)
 			return nil, err
 		}
 
-		if lastParam.Type() != param.Type() || lastParam.Value() != param.Value() {
+		if !sameValue(lastParam, param) {
 			result = false
 		}
 
@@ -51,11 +51,7 @@ func __negate(params []mir.Expression, session *mir.Session) (mir.Expression, er
 		return nil, err
 	}
 
-	if param.Type() != mir.BooleanExpr {
-		return nil, fmt.Errorf("Wrong type '%s' passed to cmp:[!] function", param.Type())
-	}
-
-	return mir.CreateBooleanExpression(!param.(*mir.BooleanExpression).Val)
+	return mir.CreateBooleanExpression(!isTruthy(param))
 }
 
 func __if(params []mir.Expression, session *mir.Session) (mir.Expression, error) {
@@ -73,8 +69,7 @@ func __if(params []mir.Expression, session *mir.Session) (mir.Expression, error)
 		return nil, err
 	}
 
-	if fParam.Type() == mir.BooleanExpr &&
-		!fParam.(*mir.BooleanExpression).Val {
+	if !isTruthy(fParam) {
 
 		if len(params) == 3 {
 			return evaluate(params[2], session)
@@ -119,10 +114,14 @@ func __exec(params []mir.Expression, session *mir.Session) (mir.Expression, erro
 	exitCode := 0
 
 	if err != nil {
-		fErr := err.(*exec.ExitError)
-
-		stdErr = strings.Trim(string(fErr.Stderr), "\n")
-		exitCode = fErr.ExitCode()
+		if fErr, ok := err.(*exec.ExitError); ok {
+			stdErr = strings.Trim(string(fErr.Stderr), "\n")
+			exitCode = fErr.ExitCode()
+		} else {
+			// The command could not start at all (not found, not executable)
+			stdErr = err.Error()
+			exitCode = -1
+		}
 	}
 
 	exitCodeExpr, _ := mir.CreateNumberExpression(int64(exitCode), 1)
@@ -185,24 +184,65 @@ func matchAlike(pattern, expr mir.Expression, session *mir.Session) bool {
 	return false
 }
 
-// @TODO: Fix variadics and implement this in milho
 func __execCode(params []mir.Expression, session *mir.Session) (mir.Expression, error) {
-	output, _ := __exec(params, session)
+	output, err := __exec(params, session)
+	if err != nil {
+		return nil, err
+	}
 	exprs := output.(*mir.ListExpression).Expressions
 
 	return exprs[0], nil
 }
 
 func __execStdout(params []mir.Expression, session *mir.Session) (mir.Expression, error) {
-	output, _ := __exec(params, session)
+	output, err := __exec(params, session)
+	if err != nil {
+		return nil, err
+	}
 	exprs := output.(*mir.ListExpression).Expressions
 
 	return exprs[1], nil
 }
 
 func __execStderr(params []mir.Expression, session *mir.Session) (mir.Expression, error) {
-	output, _ := __exec(params, session)
+	output, err := __exec(params, session)
+	if err != nil {
+		return nil, err
+	}
 	exprs := output.(*mir.ListExpression).Expressions
 
 	return exprs[2], nil
+}
+
+// isTruthy is the one rule for conditions: False, Nil and the empty list
+// (which is Nil) are false; every other value, 0 and "" included, is true.
+func isTruthy(value mir.Expression) bool {
+	switch value.Type() {
+	case mir.NilExpr:
+		return false
+	case mir.ListExpr:
+		return len(value.(*mir.ListExpression).Expressions) > 0
+	case mir.BooleanExpr:
+		return value.(*mir.BooleanExpression).Val
+	}
+	return true
+}
+
+// sameValue is =: same type and same literal, with the empty list and Nil
+// being the same thing.
+func sameValue(a, b mir.Expression) bool {
+	if isEmpty(a) && isEmpty(b) {
+		return true
+	}
+	return a.Type() == b.Type() && a.Value() == b.Value()
+}
+
+func isEmpty(value mir.Expression) bool {
+	switch value.Type() {
+	case mir.NilExpr:
+		return true
+	case mir.ListExpr:
+		return len(value.(*mir.ListExpression).Expressions) == 0
+	}
+	return false
 }
