@@ -55,7 +55,7 @@ Tokenizer > Parser > MIR
             </label>
         </div>
     </div>
-    <script src="./js/wasm_exec.js"></script>
+    <script src="./js/wasm_exec.js?v=20261228"></script>
     <script>
         let n = 0;
         let replSession = null;
@@ -75,7 +75,7 @@ Tokenizer > Parser > MIR
 
         const go = new Go();
         (async _ => {
-            const milho = await fetch('./wasm/milho.wasm')
+            const milho = await fetch('./wasm/milho.wasm?v=20261228')
             const buffer = await milho.arrayBuffer()
             const result = await WebAssembly.instantiate(buffer, go.importObject)
 
