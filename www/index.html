@@ -67,7 +67,7 @@ Tokenizer > Parser > MIR
         const versionPooling = setInterval(vp, 100);
         function vp() {
             if (typeof replVersion !== 'undefined') {
-                rBox.innerHTML+= `<div style="margin-bottom: 20px; font-weight: bold;">Milho REPL 🌽 v.${replVersion} <br>Danilo Fragoso &lt;danilo.fragoso@gmail.com&gt; - 2021</div>`
+                rBox.innerHTML+= `<div style="margin-bottom: 20px; font-weight: bold;">Milho REPL 🌽 v.${replVersion} <br>Danilo Fragoso &lt;danilo.fragoso@gmail.com&gt; - ${new Date().getFullYear()}</div>`
                 
                 clearInterval(versionPooling);
             };
