@@ -1,382 +1,1365 @@
 package compiler
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/danfragoso/milho/mir"
 )
 
-type JSValue interface {
-	String() string
-}
-
-type JSValue_String struct {
-	Value string
-}
-
-func (v *JSValue_String) String() string {
-	return fmt.Sprintf("\"%s\"", v.Value)
-}
-
-type JSValue_Array struct {
-	Values []JSValue
-}
-
-func (v *JSValue_Array) String() string {
-	str := "["
-	for _, val := range v.Values {
-		str += val.String() + ", "
+// TranspileProgram translates a list of MIR expressions into one standalone
+// JavaScript program. The runtime prelude is emitted once, followed by the
+// program statements.
+func TranspileProgram(exprs []mir.Expression) (string, error) {
+	c := &jsCompiler{}
+	body, err := c.program(exprs)
+	if err != nil {
+		return "", err
 	}
 
-	return str[:len(str)-2] + "]"
-}
-
-type JSValue_Number struct {
-	Value string
-}
-
-func (v *JSValue_Number) String() string {
-	return fmt.Sprintf("%s", v.Value)
-}
-
-type JSValue_Identifier struct {
-	Name string
-}
-
-func isJSReserverd(identifier string) bool {
-	reserved := []string{
-		"break", "case", "catch", "continue", "debugger", "default", "delete", "do", "else", "finally", "for", "function", "if", "in", "instanceof", "new", "return", "switch", "this", "throw", "try", "typeof", "var", "void", "while", "with",
-		"class", "const", "enum", "export", "extends", "import", "super",
-		"implements", "interface", "let", "package", "private", "protected", "public", "static", "yield",
-		"null", "true", "false",
+	var out strings.Builder
+	out.WriteString(runtimeJS)
+	out.WriteString("\n")
+	out.WriteString(c.builtinAliases())
+	out.WriteString("\n// --- Milho program ---\n")
+	out.WriteString(body)
+	if !strings.HasSuffix(body, "\n") {
+		out.WriteString("\n")
 	}
-	for _, r := range reserved {
-		if r == identifier {
-			return true
-		}
-	}
-
-	return false
+	return out.String(), nil
 }
 
-func (v *JSValue_Identifier) String() string {
-	if isJSReserverd(v.Name) {
-		return "_" + v.Name
-	}
-
-	return v.Name
+// TranspileProgramBody emits only the generated program statements, without
+// the runtime prelude. Useful for REPL previews and embedding.
+func TranspileProgramBody(exprs []mir.Expression) (string, error) {
+	c := &jsCompiler{}
+	return c.program(exprs)
 }
 
-type JSValue_Undefined struct{}
-
-func (v *JSValue_Undefined) String() string {
-	return "undefined"
-}
-
-type JSValue_Lambda struct {
-	Params []JSValue
-	Body   JSValue
-}
-
-func (v *JSValue_Lambda) String() string {
-	params := "("
-	for _, p := range v.Params {
-		params += p.String() + ", "
-	}
-	params = params[:len(params)-2] + ")"
-	return fmt.Sprintf(` %s => {
-	return %s
-}`, params, v.Body)
-}
-
-type JSValue_Declaration struct {
-	Type       string
-	Identifier string
-	Value      JSValue
-}
-
-func (v *JSValue_Declaration) String() string {
-	return fmt.Sprintf("%s %s = %s;", v.Type, v.Identifier, v.Value.String())
-}
-
-type JSValue_FunctionDeclaration struct {
-	Name   string
-	Params []JSValue
-	Body   JSValue
-}
-
-func (v *JSValue_FunctionDeclaration) String() string {
-	params := "("
-	for _, p := range v.Params {
-		params += p.String() + ", "
-	}
-	params = params[:len(params)-2] + ")"
-	return fmt.Sprintf(`function %s%s {
-	return %s
-}`, v.Name, params, v.Body)
-}
-
-type JSValue_IfElseBlock struct {
-	Condition JSValue
-	IfBody    JSValue
-	ElseBody  JSValue
-}
-
-func (v *JSValue_IfElseBlock) String() string {
-	return fmt.Sprintf("%s ? %s : %s;", v.Condition, v.IfBody, v.ElseBody)
-	// 	return fmt.Sprintf(`if (%s) {
-	// 	return %s
-	// } else {
-	// 	return %s
-	// }`, v.Condition, v.IfBody, v.ElseBody)
-}
-
-type JSValue_Operator struct {
-	Operator string
-	Left     JSValue
-	Right    JSValue
-}
-
-func (v *JSValue_Operator) String() string {
-	return fmt.Sprintf("%s %s %s", v.Left, v.Operator, v.Right)
-}
-
-type JSValue_FunctionCall struct {
-	Target string
-	Params []JSValue
-}
-
-func (v *JSValue_FunctionCall) String() string {
-	callStr := fmt.Sprintf("%s(", v.Target)
-	for i, param := range v.Params {
-		pValue := param.String()
-		if i+1 != len(v.Params) {
-			pValue += ","
-		}
-
-		callStr += pValue
-	}
-
-	return callStr + ")"
-}
-
-func methodCall(params []mir.Expression, methodName string) JSValue {
-	call := &JSValue_FunctionCall{}
-
-	if len(params) != 2 {
-		fmt.Println("wrong params for method call JS")
-	}
-
-	call.Target = exprToJSValue(params[0]).String() + "." + methodName
-	call.Params = append(call.Params, exprToJSValue(params[1]))
-
-	return call
-}
-
-func lambda(params []mir.Expression) JSValue {
-	lambda := &JSValue_Lambda{}
-
-	if len(params) != 2 {
-		fmt.Println("wrong params for lambda JS")
-	}
-
-	if params[0].Type() != mir.ListExpr {
-		fmt.Println("error js lambda must be symbol")
-	}
-
-	for _, p := range params[0].(*mir.ListExpression).Expressions {
-		lambda.Params = append(lambda.Params, exprToJSValue(p))
-	}
-
-	lambda.Body = exprToJSValue(params[1])
-	return lambda
-}
-
-func ifElseBlock(params []mir.Expression) JSValue {
-	ifElse := &JSValue_IfElseBlock{}
-	if len(params) != 3 {
-		fmt.Println("error if else block must have 3 params")
-	}
-
-	ifElse.Condition = exprToJSValue(params[0])
-	ifElse.IfBody = exprToJSValue(params[1])
-	ifElse.ElseBody = exprToJSValue(params[2])
-
-	return ifElse
-}
-
-func logCall(params []mir.Expression) JSValue {
-	call := &JSValue_FunctionCall{}
-	call.Target = "console.log"
-
-	for _, param := range params {
-		call.Params = append(call.Params, exprToJSValue(param))
-	}
-
-	return call
-}
-
-func fnDeclaration(params []mir.Expression) JSValue {
-	declaration := &JSValue_FunctionDeclaration{}
-
-	if len(params) != 3 {
-		fmt.Println("wrong params for def JS")
-	}
-
-	if params[0].Type() != mir.SymbolExpr {
-		fmt.Println("error js defn must be symbol")
-	}
-
-	if params[1].Type() != mir.ListExpr {
-		fmt.Println("error js defn params must be list")
-	}
-
-	declaration.Name = params[0].Value()
-	for _, p := range params[1].(*mir.ListExpression).Expressions {
-		declaration.Params = append(declaration.Params, exprToJSValue(p))
-	}
-
-	declaration.Body = exprToJSValue(params[2])
-	return declaration
-}
-
-func objDeclaration(params []mir.Expression) JSValue {
-	declaration := &JSValue_Declaration{}
-	declaration.Type = "const"
-
-	if len(params) != 2 {
-		fmt.Println("wrong params for def JS")
-	}
-
-	if params[0].Type() != mir.SymbolExpr {
-		fmt.Println("errow js def must be symbol")
-	}
-
-	declaration.Identifier = params[0].Value()
-	declaration.Value = exprToJSValue(params[1])
-
-	return declaration
-}
-
+// TranspileJS keeps the old single-expression entry point. It returns a
+// complete runnable program for that expression.
 func TranspileJS(expr mir.Expression) string {
-	return transpileExpr(expr)
+	out, err := TranspileProgram([]mir.Expression{expr})
+	if err != nil {
+		return "throw new Error(" + jsString(err.Error()) + ");\n"
+	}
+	return out
 }
 
-func transpileExpr(expr mir.Expression) string {
-	switch expr.Type() {
-	case mir.ListExpr:
-		return transpileListExpr(expr).String()
-	}
+type jsCompiler struct{}
 
-	return exprToJSValue(expr).String()
+func jsString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 
-func transpileListExpr(expr mir.Expression) JSValue {
-	expressions := expr.(*mir.ListExpression).Expressions
-	if len(expressions) == 0 {
-		return &JSValue_Undefined{}
+func jsIntLit(n int64) string {
+	if n <= 9007199254740991 && n >= -9007199254740991 {
+		return strconv.FormatInt(n, 10)
 	}
-
-	firstExpr := expressions[0]
-	switch firstExpr.Type() {
-	case mir.SymbolExpr:
-		sym := firstExpr.(*mir.SymbolExpression)
-		return matchListSymbolExpr(sym, expressions[1:])
-	}
-
-	return &JSValue_String{}
+	return strconv.FormatInt(n, 10) + "n"
 }
 
-func matchListSymbolExpr(symbol *mir.SymbolExpression, params []mir.Expression) JSValue {
-	switch symbol.Identifier {
-	case "def":
-		return objDeclaration(params)
-	case "defn":
-		return fnDeclaration(params)
-	case "print":
-		return logCall(params)
-	case "if":
-		return ifElseBlock(params)
-	case "-":
-		return makeOperator("-", params)
-	case "*":
-		return makeOperator("*", params)
-	case "=":
-		return makeOperator("===", params)
-	case "fn":
-		return lambda(params)
-	case "split":
-		return methodCall(params, "split")
-	case "map":
-		return methodCall(params, "map")
-	case "join":
-		return methodCall(params, "join")
-	case "quote":
-		return literal(params)
-	}
-
-	return makeFunctionCall(symbol, params)
-}
-
-func literal(params []mir.Expression) JSValue {
-	params = params[0].(*mir.ListExpression).Expressions
-	array := &JSValue_Array{}
-	for _, p := range params {
-		array.Values = append(array.Values, exprToJSValue(p))
-	}
-	return array
-}
-
-func makeOperator(operator string, params []mir.Expression) JSValue {
-	return &JSValue_Operator{
-		Operator: operator,
-		Left:     exprToJSValue(params[0]),
-		Right:    exprToJSValue(params[1]),
-	}
-}
-
-func makeFunctionCall(symbol *mir.SymbolExpression, params []mir.Expression) JSValue {
-	call := &JSValue_FunctionCall{}
-	call.Target = symbol.Identifier
-
-	for _, param := range params {
-		call.Params = append(call.Params, exprToJSValue(param))
-	}
-
-	return call
-}
-
-func exprToJSValue(expr mir.Expression) JSValue {
-	var returnValue JSValue = &JSValue_Undefined{}
-	switch expr.Type() {
-	case mir.ListExpr:
-		returnValue = transpileListExpr(expr)
-
-	case mir.StringExpr:
-		returnValue = &JSValue_String{
-			Value: expr.(*mir.StringExpression).Val,
-		}
-
-	case mir.NumberExpr:
-		numerator := expr.(*mir.NumberExpression).Numerator
-		denominator := expr.(*mir.NumberExpression).Denominator
-
-		if denominator == 1 {
-			returnValue = &JSValue_Number{
-				Value: strconv.FormatInt(numerator, 10),
-			}
+// mangleName maps any Milho identifier to a safe, injective JavaScript
+// identifier. Letters and digits are kept, everything else is hex-escaped.
+func mangleName(name string) string {
+	var b strings.Builder
+	b.WriteString("m_")
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
 		} else {
-			returnValue = &JSValue_Number{
-				Value: strconv.FormatFloat(float64(numerator)/float64(denominator), 'f', 64, 64),
+			fmt.Fprintf(&b, "_x%x_", r)
+		}
+	}
+	return b.String()
+}
+
+func (c *jsCompiler) builtinAliases() string {
+	type alias struct {
+		name string
+		expr string
+	}
+	aliases := []alias{
+		{"type", "__m.type"},
+		{"+", "__m.add"},
+		{"-", "__m.sub"},
+		{"*", "__m.mul"},
+		{"/", "__m.div"},
+		{"<", "__m.lt"},
+		{">", "__m.gt"},
+		{"<=", "__m.lte"},
+		{">=", "__m.gte"},
+		{"=", "__m.eq"},
+		{"!", "__m.not"},
+		{"quot", "__m.quot"},
+		{"rem", "__m.rem"},
+		{"map", "__m.map"},
+		{"filter", "__m.filter"},
+		{"reduce", "__m.reduce"},
+		{"list", "__m.list"},
+		{"cons", "__m.cons"},
+		{"car", "__m.car"},
+		{"cdr", "__m.cdr"},
+		{"push", "__m.push"},
+		{"len", "__m.len"},
+		{"range", "__m.range"},
+		{"str", "__m.str"},
+		{"split", "__m.split"},
+		{"join", "__m.join"},
+		{"substring", "__m.substring"},
+		{"replace", "__m.replace"},
+		{"index-of", "__m.indexOf"},
+		{"contains", "__m.contains"},
+		{"url-encode", "__m.urlEncode"},
+		{"url-decode", "__m.urlDecode"},
+		{"to-number", "__m.toNumber"},
+		{"map-create", "__m.mapCreate"},
+		{"map-get", "__m.mapGet"},
+		{"map-set", "__m.mapSet"},
+		{"map-delete", "__m.mapDelete"},
+		{"map-keys", "__m.mapKeys"},
+		{"map-from-json", "__m.mapFromJson"},
+		{"print", "__m.print"},
+		{"println", "__m.println"},
+		{"pr", "__m.pr"},
+		{"prn", "__m.prn"},
+		{"read", "__m.read"},
+		{"getenv", "__m.getenv"},
+		{"timestamp", "__m.timestamp"},
+		{"sleep", "__m.sleep"},
+		{"exit", "__m.exit"},
+		{"random-string", "__m.randomString"},
+		{"random-token", "__m.randomToken"},
+		{"exec", "__m.exec"},
+		{"exec-code", "__m.execCode"},
+		{"exec-stdout", "__m.execStdout"},
+		{"exec-stderr", "__m.execStderr"},
+		{"symbols", "__m.symbols"},
+		{"eval", `__m.unsupported("eval")`},
+		{"http-fetch", `__m.unsupported("http-fetch")`},
+		{"geoip-lookup", `__m.unsupported("geoip-lookup")`},
+		{"hmac-sha256", `__m.unsupported("hmac-sha256")`},
+		{"secure-equal", `__m.unsupported("secure-equal")`},
+		{"http-server-create", `__m.unsupported("http-server-create")`},
+		{"http-server-route", `__m.unsupported("http-server-route")`},
+		{"http-server-start", `__m.unsupported("http-server-start")`},
+		{"http-server-start-async", `__m.unsupported("http-server-start-async")`},
+		{"http-server-stop", `__m.unsupported("http-server-stop")`},
+		{"http-request-method", `__m.unsupported("http-request-method")`},
+		{"http-request-path", `__m.unsupported("http-request-path")`},
+		{"http-request-headers", `__m.unsupported("http-request-headers")`},
+		{"http-request-body", `__m.unsupported("http-request-body")`},
+		{"http-request-query", `__m.unsupported("http-request-query")`},
+		{"http-response-status", `__m.unsupported("http-response-status")`},
+		{"http-response-header", `__m.unsupported("http-response-header")`},
+		{"http-response-body", `__m.unsupported("http-response-body")`},
+		{"http-response-json", `__m.unsupported("http-response-json")`},
+		{"tcp-connect", `__m.unsupported("tcp-connect")`},
+		{"tcp-write", `__m.unsupported("tcp-write")`},
+		{"tcp-read", `__m.unsupported("tcp-read")`},
+		{"tcp-read-line", `__m.unsupported("tcp-read-line")`},
+		{"tcp-close", `__m.unsupported("tcp-close")`},
+		{"Real", "true"},
+		{"Feike", "false"},
+	}
+
+	var b strings.Builder
+	for _, a := range aliases {
+		fmt.Fprintf(&b, "var %s = %s;\n", mangleName(a.name), a.expr)
+	}
+	// Compatibility type predicates from the interpreter prelude.
+	predicates := []struct {
+		name string
+		typ  string
+	}{
+		{"Number?", "Number"},
+		{"String?", "String"},
+		{"Bool?", "Boolean"},
+		{"Symbol?", "Symbol"},
+	}
+	for _, p := range predicates {
+		fmt.Fprintf(&b, "var %s = function (v) { return __m.eq(__m.type(v), Symbol.for(%s)); };\n",
+			mangleName(p.name), jsString(p.typ))
+	}
+	return b.String()
+}
+
+func formHead(expr mir.Expression) (string, bool) {
+	if expr.Type() != mir.ListExpr {
+		return "", false
+	}
+	es := expr.(*mir.ListExpression).Expressions
+	if len(es) == 0 || es[0].Type() != mir.SymbolExpr {
+		return "", false
+	}
+	return es[0].(*mir.SymbolExpression).Identifier, true
+}
+
+func isForm(expr mir.Expression, name string) bool {
+	h, ok := formHead(expr)
+	return ok && h == name
+}
+
+func flattenDo(exprs []mir.Expression) []mir.Expression {
+	var out []mir.Expression
+	for _, expr := range exprs {
+		if isForm(expr, "do") {
+			es := expr.(*mir.ListExpression).Expressions
+			out = append(out, flattenDo(es[1:])...)
+		} else {
+			out = append(out, expr)
+		}
+	}
+	return out
+}
+
+func (c *jsCompiler) program(exprs []mir.Expression) (string, error) {
+	exprs = flattenDo(exprs)
+	var b strings.Builder
+	for _, expr := range exprs {
+		if head, ok := formHead(expr); ok {
+			switch head {
+			case "def":
+				stmt, err := c.defStatement(expr)
+				if err != nil {
+					return "", err
+				}
+				b.WriteString(stmt + "\n")
+				continue
+			case "defn":
+				stmt, err := c.defnStatement(expr)
+				if err != nil {
+					return "", err
+				}
+				b.WriteString(stmt + "\n")
+				continue
+			case "import":
+				b.WriteString("/* import ignored by JS backend */\n")
+				continue
+			}
+		}
+		code, err := c.expr(expr)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(code + ";\n")
+	}
+	return b.String(), nil
+}
+
+func (c *jsCompiler) defStatement(expr mir.Expression) (string, error) {
+	name, value, err := c.parseDef(expr)
+	if err != nil {
+		return "", err
+	}
+	return "var " + mangleName(name) + " = " + value + ";", nil
+}
+
+func (c *jsCompiler) defnStatement(expr mir.Expression) (string, error) {
+	name, fn, err := c.parseDefn(expr)
+	if err != nil {
+		return "", err
+	}
+	return "var " + mangleName(name) + " = " + fn + ";", nil
+}
+
+func (c *jsCompiler) parseDef(expr mir.Expression) (string, string, error) {
+	es := expr.(*mir.ListExpression).Expressions
+	if len(es) != 3 {
+		return "", "", fmt.Errorf("def: expected a name and a value")
+	}
+	if es[1].Type() != mir.SymbolExpr {
+		return "", "", fmt.Errorf("def: first argument must be a symbol")
+	}
+	value, err := c.expr(es[2])
+	if err != nil {
+		return "", "", err
+	}
+	return es[1].(*mir.SymbolExpression).Identifier, value, nil
+}
+
+func (c *jsCompiler) parseDefn(expr mir.Expression) (string, string, error) {
+	es := expr.(*mir.ListExpression).Expressions
+	if len(es) < 3 {
+		return "", "", fmt.Errorf("defn: expected a name and a body")
+	}
+	if es[1].Type() != mir.SymbolExpr {
+		return "", "", fmt.Errorf("defn: first argument must be a symbol")
+	}
+	fn, err := c.function(es[2:])
+	if err != nil {
+		return "", "", err
+	}
+	return es[1].(*mir.SymbolExpression).Identifier, fn, nil
+}
+
+func (c *jsCompiler) block(raw []mir.Expression) ([]string, string, error) {
+	exprs := flattenDo(raw)
+	if len(exprs) == 0 {
+		return nil, "null", nil
+	}
+
+	var stmts []string
+	var result string
+	for i, expr := range exprs {
+		last := i == len(exprs)-1
+		if head, ok := formHead(expr); ok {
+			switch head {
+			case "def":
+				stmt, err := c.defStatement(expr)
+				if err != nil {
+					return nil, "", err
+				}
+				stmts = append(stmts, stmt)
+				if last {
+					name, _, _ := c.parseDef(expr)
+					result = "Symbol.for(" + jsString(name) + ")"
+				}
+				continue
+			case "defn":
+				stmt, err := c.defnStatement(expr)
+				if err != nil {
+					return nil, "", err
+				}
+				stmts = append(stmts, stmt)
+				if last {
+					name, _, _ := c.parseDefn(expr)
+					result = mangleName(name)
+				}
+				continue
+			case "import":
+				if last {
+					result = "null"
+				}
+				continue
 			}
 		}
 
+		code, err := c.expr(expr)
+		if err != nil {
+			return nil, "", err
+		}
+		if last {
+			result = code
+		} else {
+			stmts = append(stmts, code+";")
+		}
+	}
+	if result == "" {
+		result = "null"
+	}
+	return stmts, result, nil
+}
+
+func (c *jsCompiler) iife(exprs []mir.Expression) (string, error) {
+	stmts, result, err := c.block(exprs)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteString("(function () {\n")
+	for _, stmt := range stmts {
+		b.WriteString("  " + stmt + "\n")
+	}
+	b.WriteString("  return " + result + ";\n")
+	b.WriteString("})()")
+	return b.String(), nil
+}
+
+func (c *jsCompiler) expr(expr mir.Expression) (string, error) {
+	switch expr.Type() {
+	case mir.ListExpr:
+		return c.list(expr.(*mir.ListExpression).Expressions)
+	case mir.StringExpr:
+		return jsString(expr.(*mir.StringExpression).Val), nil
+	case mir.NumberExpr:
+		n := expr.(*mir.NumberExpression)
+		if n.Denominator == 1 {
+			return jsIntLit(n.Numerator), nil
+		}
+		return "__m.frac(" + strconv.FormatInt(n.Numerator, 10) + ", " + strconv.FormatInt(n.Denominator, 10) + ")", nil
+	case mir.BooleanExpr:
+		if expr.(*mir.BooleanExpression).Val {
+			return "true", nil
+		}
+		return "false", nil
+	case mir.NilExpr:
+		return "null", nil
+	case mir.ByteExpr:
+		return strconv.FormatUint(uint64(expr.(*mir.ByteExpression).Val), 10), nil
 	case mir.SymbolExpr:
-		returnValue = &JSValue_Identifier{
-			Name: expr.(*mir.SymbolExpression).Identifier,
+		name := expr.(*mir.SymbolExpression).Identifier
+		switch name {
+		case "Nil":
+			return "null", nil
+		case "True", "Real":
+			return "true", nil
+		case "False", "Feike":
+			return "false", nil
+		}
+		return mangleName(name), nil
+	default:
+		return "", fmt.Errorf("js backend: unsupported expression type %s", expr.Type())
+	}
+}
+
+func (c *jsCompiler) list(es []mir.Expression) (string, error) {
+	if len(es) == 0 {
+		return "null", nil
+	}
+
+	if es[0].Type() == mir.SymbolExpr {
+		name := es[0].(*mir.SymbolExpression).Identifier
+		switch name {
+		case "def", "defn":
+			return c.iife([]mir.Expression{&mir.ListExpression{Expressions: es}})
+		case "if":
+			return c.ifExpr(es[1:])
+		case "do":
+			return c.iife(es[1:])
+		case "let":
+			return c.letExpr(es[1:])
+		case "fn":
+			return c.function(es[1:])
+		case "quote":
+			if len(es) != 2 {
+				return "", fmt.Errorf("quote: expected 1 parameter")
+			}
+			return c.quoted(es[1])
+		case "match":
+			return c.matchExpr(es[1:])
+		case "map-create":
+			return c.mapCreateExpr(es[1:])
+		case "time":
+			if len(es) == 1 {
+				// Some older examples use (time) as a clock value.
+				return "__m.timestamp()", nil
+			}
+			if len(es) != 2 {
+				return "", fmt.Errorf("time: expected 0 or 1 parameters")
+			}
+			body, err := c.expr(es[1])
+			if err != nil {
+				return "", err
+			}
+			return "__m.time(function () { return " + body + "; })", nil
+		case "import":
+			return "null", nil
+		}
+
+		// Operators map directly to runtime functions.
+		ops := map[string]string{
+			"+": "add", "-": "sub", "*": "mul", "/": "div",
+			"<": "lt", ">": "gt", "<=": "lte", ">=": "gte",
+			"=": "eq", "!": "not", "quot": "quot", "rem": "rem",
+		}
+		if rt, ok := ops[name]; ok {
+			args, err := c.args(es[1:])
+			if err != nil {
+				return "", err
+			}
+			return "__m." + rt + "(" + args + ")", nil
+		}
+
+		// Everything else is a normal call through the symbol binding, so
+		// user-defined names can shadow builtins (like examples/hello.milho).
+		args, err := c.args(es[1:])
+		if err != nil {
+			return "", err
+		}
+		return mangleName(name) + "(" + args + ")", nil
+	}
+
+	head, err := c.expr(es[0])
+	if err != nil {
+		return "", err
+	}
+	args, err := c.args(es[1:])
+	if err != nil {
+		return "", err
+	}
+	return "(" + head + ")(" + args + ")", nil
+}
+
+func (c *jsCompiler) args(es []mir.Expression) (string, error) {
+	parts := make([]string, 0, len(es))
+	for _, e := range es {
+		code, err := c.expr(e)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, code)
+	}
+	return strings.Join(parts, ", "), nil
+}
+
+func (c *jsCompiler) ifExpr(params []mir.Expression) (string, error) {
+	if len(params) < 2 || len(params) > 3 {
+		return "", fmt.Errorf("if: expected 2 or 3 parameters, got %d", len(params))
+	}
+	cond, err := c.expr(params[0])
+	if err != nil {
+		return "", err
+	}
+	thenExpr, err := c.expr(params[1])
+	if err != nil {
+		return "", err
+	}
+	elseExpr := "null"
+	if len(params) == 3 {
+		elseExpr, err = c.expr(params[2])
+		if err != nil {
+			return "", err
+		}
+	}
+	return "(__m.truthy(" + cond + ") ? (" + thenExpr + ") : (" + elseExpr + "))", nil
+}
+
+func (c *jsCompiler) letExpr(params []mir.Expression) (string, error) {
+	if len(params) != 2 {
+		return "", fmt.Errorf("let: expected a binding list and a body, got %d parameters", len(params))
+	}
+	if params[0].Type() != mir.ListExpr {
+		return "", fmt.Errorf("let: first argument must be a list of key-value pairs")
+	}
+	bindings := params[0].(*mir.ListExpression).Expressions
+	if len(bindings)%2 != 0 {
+		return "", fmt.Errorf("let: binding list must have an even number of items")
+	}
+
+	var b strings.Builder
+	b.WriteString("(function () {\n")
+	var seen = map[string]bool{}
+	for i := 0; i < len(bindings); i += 2 {
+		if bindings[i].Type() != mir.SymbolExpr {
+			return "", fmt.Errorf("let: binding key must be a symbol")
+		}
+		name := bindings[i].(*mir.SymbolExpression).Identifier
+		if seen[name] {
+			return "", fmt.Errorf("let: can't redeclare variable %q", name)
+		}
+		seen[name] = true
+		val, err := c.expr(bindings[i+1])
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "  let %s = %s;\n", mangleName(name), val)
+	}
+
+	stmts, result, err := c.block([]mir.Expression{params[1]})
+	if err != nil {
+		return "", err
+	}
+	for _, stmt := range stmts {
+		b.WriteString("  " + stmt + "\n")
+	}
+	b.WriteString("  return " + result + ";\n")
+	b.WriteString("})()")
+	return b.String(), nil
+}
+
+func (c *jsCompiler) matchExpr(params []mir.Expression) (string, error) {
+	if len(params) < 1 {
+		return "", fmt.Errorf("match: expected a value")
+	}
+	value, err := c.expr(params[0])
+	if err != nil {
+		return "", err
+	}
+	clauses := make([]string, 0, len(params)-1)
+	for _, clause := range params[1:] {
+		if clause.Type() != mir.ListExpr {
+			return "", fmt.Errorf("match: each option must be a (pattern result) list")
+		}
+		es := clause.(*mir.ListExpression).Expressions
+		if len(es) != 2 {
+			return "", fmt.Errorf("match: each option must have a pattern and a result")
+		}
+		pat, err := c.quoted(es[0])
+		if err != nil {
+			return "", err
+		}
+		res, err := c.expr(es[1])
+		if err != nil {
+			return "", err
+		}
+		clauses = append(clauses, "["+pat+", function () { return "+res+"; }]")
+	}
+	return "__m.match(" + value + ", [" + strings.Join(clauses, ", ") + "])", nil
+}
+
+func (c *jsCompiler) mapCreateExpr(params []mir.Expression) (string, error) {
+	pairs := make([]string, 0, len(params))
+	for _, param := range params {
+		if param.Type() != mir.ListExpr {
+			return "", fmt.Errorf("map-create: each entry must be a (key value) list")
+		}
+		es := param.(*mir.ListExpression).Expressions
+		if len(es) != 2 {
+			return "", fmt.Errorf("map-create: each entry must have a key and a value")
+		}
+		if es[0].Type() != mir.SymbolExpr {
+			return "", fmt.Errorf("map-create: key must be a symbol")
+		}
+		key := es[0].(*mir.SymbolExpression).Identifier
+		val, err := c.expr(es[1])
+		if err != nil {
+			return "", err
+		}
+		pairs = append(pairs, "["+jsString(key)+", "+val+"]")
+	}
+	return "__m.mapCreate([" + strings.Join(pairs, ", ") + "])", nil
+}
+
+func (c *jsCompiler) quoted(expr mir.Expression) (string, error) {
+	switch expr.Type() {
+	case mir.ListExpr:
+		es := expr.(*mir.ListExpression).Expressions
+		parts := make([]string, 0, len(es))
+		for _, e := range es {
+			code, err := c.quoted(e)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, code)
+		}
+		return "[" + strings.Join(parts, ", ") + "]", nil
+	case mir.SymbolExpr:
+		return "Symbol.for(" + jsString(expr.(*mir.SymbolExpression).Identifier) + ")", nil
+	case mir.StringExpr:
+		return jsString(expr.(*mir.StringExpression).Val), nil
+	case mir.NumberExpr:
+		n := expr.(*mir.NumberExpression)
+		if n.Denominator == 1 {
+			return jsIntLit(n.Numerator), nil
+		}
+		return "__m.frac(" + strconv.FormatInt(n.Numerator, 10) + ", " + strconv.FormatInt(n.Denominator, 10) + ")", nil
+	case mir.BooleanExpr:
+		if expr.(*mir.BooleanExpression).Val {
+			return "true", nil
+		}
+		return "false", nil
+	case mir.NilExpr:
+		return "null", nil
+	default:
+		return "", fmt.Errorf("quote: unsupported expression type %s", expr.Type())
+	}
+}
+
+// ---- Functions --------------------------------------------------------------
+
+type fnArity struct {
+	params   []string
+	variadic bool
+	body     mir.Expression
+}
+
+func parseArity(paramList, body mir.Expression) (fnArity, error) {
+	if paramList.Type() != mir.ListExpr {
+		return fnArity{}, fmt.Errorf("function: parameters must be a list")
+	}
+	items := paramList.(*mir.ListExpression).Expressions
+	a := fnArity{body: body}
+	seen := map[string]bool{}
+	for i, item := range items {
+		if item.Type() != mir.SymbolExpr {
+			return fnArity{}, fmt.Errorf("function: every parameter must be a symbol")
+		}
+		param := item.(*mir.SymbolExpression).Identifier
+		if strings.HasPrefix(param, "+") && len(param) > 1 {
+			if i+1 != len(items) {
+				return fnArity{}, fmt.Errorf("function: only the last parameter can be variadic")
+			}
+			a.variadic = true
+		}
+		key := strings.TrimPrefix(param, "+")
+		if seen[key] {
+			return fnArity{}, fmt.Errorf("function: parameter %s is repeated", param)
+		}
+		seen[key] = true
+		a.params = append(a.params, param)
+	}
+	return a, nil
+}
+
+func parseArities(forms []mir.Expression) ([]fnArity, error) {
+	if len(forms) == 0 {
+		return nil, fmt.Errorf("function: expected a body")
+	}
+
+	isClause := func(form mir.Expression) bool {
+		if form.Type() != mir.ListExpr {
+			return false
+		}
+		es := form.(*mir.ListExpression).Expressions
+		return len(es) == 2 && es[0].Type() == mir.ListExpr
+	}
+
+	multi := true
+	for _, form := range forms {
+		if !isClause(form) {
+			multi = false
+			break
+		}
+	}
+	if len(forms) == 2 && forms[0].Type() == mir.ListExpr {
+		allSymbols := true
+		for _, p := range forms[0].(*mir.ListExpression).Expressions {
+			if p.Type() != mir.SymbolExpr {
+				allSymbols = false
+				break
+			}
+		}
+		if allSymbols {
+			multi = false
 		}
 	}
 
-	return returnValue
+	var arities []fnArity
+	seen := map[int]bool{}
+	add := func(a fnArity) error {
+		key := len(a.params)
+		if a.variadic {
+			key = -1
+		}
+		if seen[key] {
+			if key == -1 {
+				return fmt.Errorf("function: only one variadic body is allowed")
+			}
+			return fmt.Errorf("function: two bodies take %d parameters", key)
+		}
+		seen[key] = true
+		arities = append(arities, a)
+		return nil
+	}
+
+	if multi {
+		for _, form := range forms {
+			es := form.(*mir.ListExpression).Expressions
+			a, err := parseArity(es[0], es[1])
+			if err != nil {
+				return nil, err
+			}
+			if err := add(a); err != nil {
+				return nil, err
+			}
+		}
+		return arities, nil
+	}
+
+	if len(forms) != 2 {
+		return nil, fmt.Errorf("function: expected a parameter list and one body")
+	}
+	a, err := parseArity(forms[0], forms[1])
+	if err != nil {
+		return nil, err
+	}
+	if err := add(a); err != nil {
+		return nil, err
+	}
+	return arities, nil
 }
+
+func (c *jsCompiler) function(forms []mir.Expression) (string, error) {
+	arities, err := parseArities(forms)
+	if err != nil {
+		return "", err
+	}
+
+	var fixed, variadic []fnArity
+	for _, a := range arities {
+		if a.variadic {
+			variadic = append(variadic, a)
+		} else {
+			fixed = append(fixed, a)
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("function () {\n")
+	b.WriteString("  var __args = Array.prototype.slice.call(arguments);\n")
+
+	for _, a := range fixed {
+		fmt.Fprintf(&b, "  if (__args.length === %d) {\n", len(a.params))
+		for i, p := range a.params {
+			fmt.Fprintf(&b, "    var %s = __args[%d];\n", mangleName(p), i)
+		}
+		stmts, result, err := c.block([]mir.Expression{a.body})
+		if err != nil {
+			return "", err
+		}
+		for _, stmt := range stmts {
+			b.WriteString("    " + stmt + "\n")
+		}
+		b.WriteString("    return " + result + ";\n")
+		b.WriteString("  }\n")
+	}
+
+	for _, a := range variadic {
+		fixedCount := len(a.params) - 1
+		if fixedCount == 0 {
+			b.WriteString("  if (true) {\n")
+		} else {
+			fmt.Fprintf(&b, "  if (__args.length >= %d) {\n", fixedCount)
+		}
+		for i := 0; i < fixedCount; i++ {
+			fmt.Fprintf(&b, "    var %s = __args[%d];\n", mangleName(a.params[i]), i)
+		}
+		fmt.Fprintf(&b, "    var %s = __args.slice(%d);\n", mangleName(a.params[fixedCount]), fixedCount)
+		stmts, result, err := c.block([]mir.Expression{a.body})
+		if err != nil {
+			return "", err
+		}
+		for _, stmt := range stmts {
+			b.WriteString("    " + stmt + "\n")
+		}
+		b.WriteString("    return " + result + ";\n")
+		b.WriteString("  }\n")
+	}
+
+	b.WriteString("  throw new Error(\"Wrong number of arguments: \" + __args.length);\n")
+	b.WriteString("}")
+	return b.String(), nil
+}
+
+const runtimeJS = `// --- Milho JS runtime ---
+var __m = (function () {
+  "use strict";
+
+  function isFrac(v) { return v !== null && typeof v === "object" && v.__milho_frac === true; }
+  function isNumber(v) { return typeof v === "number" || typeof v === "bigint" || isFrac(v); }
+  function absBig(n) { return n < 0n ? -n : n; }
+  function gcdBig(a, b) {
+    a = absBig(a); b = absBig(b);
+    while (b !== 0n) { var t = a % b; a = b; b = t; }
+    return a;
+  }
+  function safeBig(n) {
+    var max = 9007199254740991n;
+    if (n >= -max && n <= max) return Number(n);
+    return n;
+  }
+  function normFrac(n, d) {
+    if (d === 0n) throw new Error("Divide by zero error");
+    if (d < 0n) { n = -n; d = -d; }
+    if (n === 0n) return 0;
+    var g = gcdBig(n, d);
+    if (g !== 0n) { n = n / g; d = d / g; }
+    if (d === 1n) return safeBig(n);
+    return { __milho_frac: true, n: n, d: d };
+  }
+  function frac(n, d) { return normFrac(BigInt(n), BigInt(d)); }
+
+  function parseNumberString(s) {
+    s = String(s).trim();
+    var m = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(s);
+    if (!m) throw new Error("invalid number: " + s);
+    var sign = m[1] === "-" ? -1n : 1n;
+    var intPart = m[2] || "0";
+    var fracPart = m[3] || "";
+    var digits = BigInt(intPart + fracPart);
+    var exp = parseInt(m[4] || "0", 10) - fracPart.length;
+    var num = digits * sign;
+    if (exp >= 0) return normFrac(num * (10n ** BigInt(exp)), 1n);
+    return normFrac(num, 10n ** BigInt(-exp));
+  }
+
+  function toRat(v) {
+    if (isFrac(v)) return [v.n, v.d];
+    if (typeof v === "bigint") return [v, 1n];
+    if (typeof v === "number") {
+      if (!isFinite(v)) throw new Error("expected a finite number");
+      if (Number.isInteger(v)) return [BigInt(v), 1n];
+      var r = parseNumberString(String(v));
+      return isFrac(r) ? [r.n, r.d] : [BigInt(r), 1n];
+    }
+    throw new Error("expected a number, got " + typeName(v));
+  }
+
+  function ratString(v) {
+    if (isFrac(v)) return v.n.toString() + "/" + v.d.toString();
+    return String(v);
+  }
+
+  function typeName(v) {
+    if (v === null || v === undefined) return "Nil";
+    if (Array.isArray(v)) return "List";
+    if (v instanceof Map) return "Map";
+    if (isFrac(v) || typeof v === "number" || typeof v === "bigint") return "Number";
+    if (typeof v === "boolean") return "Boolean";
+    if (typeof v === "string") return "String";
+    if (typeof v === "symbol") return "Symbol";
+    if (typeof v === "function") return "FunctionExpr";
+    return "Unknown";
+  }
+  function type(v) { return Symbol.for(typeName(v)); }
+
+  function isEmpty(v) { return v === null || v === undefined || (Array.isArray(v) && v.length === 0); }
+  function truthy(v) {
+    if (v === false || v === null || v === undefined) return false;
+    if (Array.isArray(v) && v.length === 0) return false;
+    return true;
+  }
+  function not(v) { return !truthy(v); }
+
+  function symbolName(s) {
+    var k = Symbol.keyFor(s);
+    return k !== undefined ? k : (s.description !== undefined ? s.description : String(s));
+  }
+  function mapKey(k) {
+    if (typeof k === "symbol") return symbolName(k);
+    if (typeof k === "string") return k;
+    throw new Error("map key must be a symbol or a string");
+  }
+
+  function valueString(v) {
+    if (v === null || v === undefined) return "Nil";
+    if (typeof v === "string") return JSON.stringify(v);
+    if (typeof v === "boolean") return v ? "True" : "False";
+    if (isFrac(v) || typeof v === "number" || typeof v === "bigint") return ratString(v);
+    if (typeof v === "symbol") return symbolName(v);
+    if (typeof v === "function") return "fn@";
+    if (Array.isArray(v)) return "(" + v.map(valueString).join(" ") + ")";
+    if (v instanceof Map) {
+      var keys = Array.from(v.keys()).sort();
+      var parts = [];
+      for (var i = 0; i < keys.length; i++) parts.push(keys[i] + " " + valueString(v.get(keys[i])));
+      return "{" + parts.join(" ") + "}";
+    }
+    return String(v);
+  }
+  function displayArg(v, raw) {
+    if (raw && typeof v === "string") return v;
+    return valueString(v);
+  }
+  function out(s) {
+    if (typeof process !== "undefined" && process.stdout && typeof process.stdout.write === "function") {
+      process.stdout.write(s);
+    } else if (typeof console !== "undefined") {
+      console.log(s);
+    }
+  }
+  function print() {
+    var parts = [];
+    for (var i = 0; i < arguments.length; i++) parts.push(displayArg(arguments[i], true));
+    out(parts.join(" "));
+    return null;
+  }
+  function println() {
+    var parts = [];
+    for (var i = 0; i < arguments.length; i++) parts.push(displayArg(arguments[i], true));
+    out(parts.join(" ") + "\n");
+    return null;
+  }
+  function pr() {
+    var parts = [];
+    for (var i = 0; i < arguments.length; i++) parts.push(displayArg(arguments[i], false));
+    out(parts.join(" "));
+    return null;
+  }
+  function prn() {
+    var parts = [];
+    for (var i = 0; i < arguments.length; i++) parts.push(displayArg(arguments[i], false));
+    out(parts.join(" ") + "\n");
+    return null;
+  }
+
+  function numCmp(a, b) {
+    var ra = toRat(a), rb = toRat(b);
+    var left = ra[0] * rb[1], right = rb[0] * ra[1];
+    if (left < right) return -1;
+    if (left > right) return 1;
+    return 0;
+  }
+  function sameValue(a, b) {
+    if (isEmpty(a) && isEmpty(b)) return true;
+    if (Array.isArray(a) && Array.isArray(b)) {
+      if (a.length !== b.length) return false;
+      for (var i = 0; i < a.length; i++) if (!sameValue(a[i], b[i])) return false;
+      return true;
+    }
+    if (a instanceof Map && b instanceof Map) {
+      if (a.size !== b.size) return false;
+      var keys = Array.from(a.keys());
+      for (var j = 0; j < keys.length; j++) {
+        if (!b.has(keys[j])) return false;
+        if (!sameValue(a.get(keys[j]), b.get(keys[j]))) return false;
+      }
+      return true;
+    }
+    if (isNumber(a) && isNumber(b)) return numCmp(a, b) === 0;
+    if (typeof a === "symbol" && typeof b === "symbol") return a === b;
+    return a === b;
+  }
+  function eq() {
+    if (arguments.length === 0) throw new Error("Wrong number of args '0' passed to =");
+    for (var i = 1; i < arguments.length; i++) {
+      if (!sameValue(arguments[i - 1], arguments[i])) return false;
+    }
+    return true;
+  }
+  function cmpChain(args, pred) {
+    if (args.length < 2) throw new Error("comparison expects at least 2 parameters");
+    for (var i = 1; i < args.length; i++) {
+      var a = args[i - 1], b = args[i];
+      if (isNumber(a) && isNumber(b)) {
+        if (!pred(numCmp(a, b))) return false;
+      } else if (typeof a === "string" && typeof b === "string") {
+        var c = a < b ? -1 : (a > b ? 1 : 0);
+        if (!pred(c)) return false;
+      } else {
+        throw new Error("can only compare numbers or strings");
+      }
+    }
+    return true;
+  }
+  function lt() { return cmpChain(arguments, function (c) { return c < 0; }); }
+  function gt() { return cmpChain(arguments, function (c) { return c > 0; }); }
+  function lte() { return cmpChain(arguments, function (c) { return c <= 0; }); }
+  function gte() { return cmpChain(arguments, function (c) { return c >= 0; }); }
+
+  function add() {
+    var n = 0n, d = 1n;
+    for (var i = 0; i < arguments.length; i++) {
+      var r = toRat(arguments[i]);
+      n = n * r[1] + r[0] * d;
+      d = d * r[1];
+      var g = gcdBig(n, d);
+      if (g !== 0n) { n = n / g; d = d / g; }
+    }
+    return normFrac(n, d);
+  }
+  function mul() {
+    var n = 1n, d = 1n;
+    for (var i = 0; i < arguments.length; i++) {
+      var r = toRat(arguments[i]);
+      n = n * r[0];
+      d = d * r[1];
+      var g = gcdBig(n, d);
+      if (g !== 0n) { n = n / g; d = d / g; }
+    }
+    return normFrac(n, d);
+  }
+  function sub() {
+    if (arguments.length === 0) throw new Error("-: expected at least 1 parameter");
+    if (arguments.length === 1) return mul(arguments[0], -1);
+    var acc = arguments[0];
+    for (var i = 1; i < arguments.length; i++) acc = add(acc, mul(arguments[i], -1));
+    return acc;
+  }
+  function inv(v) {
+    var r = toRat(v);
+    if (r[0] === 0n) throw new Error("Divide by zero error");
+    return normFrac(r[1], r[0]);
+  }
+  function div() {
+    if (arguments.length === 0) throw new Error("/: expected at least 1 parameter");
+    if (arguments.length === 1) return inv(arguments[0]);
+    var acc = arguments[0];
+    for (var i = 1; i < arguments.length; i++) acc = mul(acc, inv(arguments[i]));
+    return acc;
+  }
+  function quot(a, b) {
+    var ra = toRat(a), rb = toRat(b);
+    if (ra[1] !== 1n || rb[1] !== 1n) throw new Error("quot: expected whole numbers");
+    if (rb[0] === 0n) throw new Error("Divide by zero error");
+    return normFrac(ra[0] / rb[0], 1n);
+  }
+  function rem(a, b) {
+    var ra = toRat(a), rb = toRat(b);
+    if (ra[1] !== 1n || rb[1] !== 1n) throw new Error("rem: expected whole numbers");
+    if (rb[0] === 0n) throw new Error("Divide by zero error");
+    return normFrac(ra[0] % rb[0], 1n);
+  }
+
+  function str() {
+    var outStr = "";
+    for (var i = 0; i < arguments.length; i++) {
+      var v = arguments[i];
+      outStr += typeof v === "string" ? v : valueString(v);
+    }
+    return outStr;
+  }
+  function split(s, sep) {
+    if (typeof s !== "string" || typeof sep !== "string") throw new Error("split: expected strings");
+    return s.split(sep);
+  }
+  function join(list, sep) {
+    if (!Array.isArray(list)) {
+      if (isEmpty(list)) return "";
+      throw new Error("join: expected a list");
+    }
+    if (typeof sep !== "string") throw new Error("join: expected a string separator");
+    for (var i = 0; i < list.length; i++) {
+      if (typeof list[i] !== "string") throw new Error("join: expected list to contain only strings");
+    }
+    return list.join(sep);
+  }
+  function substring(s, start, end) {
+    if (typeof s !== "string") throw new Error("substring: expected a string");
+    var chars = Array.from(s);
+    var a = Number(start);
+    if (!isFinite(a)) throw new Error("substring: start must be a number");
+    a = Math.trunc(a);
+    if (a < 0) a = 0;
+    if (a > chars.length) a = chars.length;
+    if (arguments.length === 2) return chars.slice(a).join("");
+    var b = Number(end);
+    if (!isFinite(b)) throw new Error("substring: end must be a number");
+    b = Math.trunc(b);
+    if (b < 0) b = 0;
+    if (b > chars.length) b = chars.length;
+    if (b < a) b = a;
+    return chars.slice(a, b).join("");
+  }
+  function replace(s, oldS, newS) {
+    if (typeof s !== "string" || typeof oldS !== "string" || typeof newS !== "string") {
+      throw new Error("replace: expected strings");
+    }
+    return s.split(oldS).join(newS);
+  }
+  function indexOf(s, sub) {
+    if (typeof s !== "string" || typeof sub !== "string") throw new Error("index-of: expected strings");
+    var idx = s.indexOf(sub);
+    if (idx < 0) return -1;
+    return Array.from(s.slice(0, idx)).length;
+  }
+  function contains(s, sub) {
+    if (typeof s !== "string" || typeof sub !== "string") throw new Error("contains: expected strings");
+    return s.indexOf(sub) !== -1;
+  }
+  function urlEncode(s) {
+    return encodeURIComponent(String(s)).replace(/%20/g, "+")
+      .replace(/[!'()*]/g, function (c) { return "%" + c.charCodeAt(0).toString(16).toUpperCase(); });
+  }
+  function urlDecode(s) {
+    try { return decodeURIComponent(String(s).replace(/\+/g, " ")); }
+    catch (e) { return String(s).replace(/\+/g, " "); }
+  }
+  function toNumber(s) {
+    if (typeof s !== "string") throw new Error("to-number: expected a string");
+    var t = s.trim();
+    if (!/^[+-]?\d+$/.test(t)) return null;
+    return safeBig(BigInt(t));
+  }
+
+  function toList(v) {
+    if (v === null || v === undefined) return [];
+    if (Array.isArray(v)) return v;
+    throw new Error("expected a list, got " + typeName(v));
+  }
+  function list() {
+    var res = [];
+    for (var i = 0; i < arguments.length; i++) res.push(arguments[i]);
+    return res;
+  }
+  function cons(x, l) { return [x].concat(toList(l)); }
+  function car(l) {
+    if (l === null || l === undefined) return null;
+    if (!Array.isArray(l)) throw new Error("car parameter must be a list");
+    return l.length ? l[0] : null;
+  }
+  function cdr(l) {
+    if (l === null || l === undefined) return null;
+    if (!Array.isArray(l)) throw new Error("cdr parameter must be a list");
+    return l.length <= 1 ? null : l.slice(1);
+  }
+  function push(item, l) { return [item].concat(toList(l)); }
+  function map(listValue, fn) {
+    var arr = toList(listValue);
+    if (typeof fn !== "function") throw new Error("map: expected a function");
+    var res = [];
+    for (var i = 0; i < arr.length; i++) res.push(fn(arr[i]));
+    return res;
+  }
+  function filter(listValue, fn) {
+    var arr = toList(listValue);
+    if (typeof fn !== "function") throw new Error("filter: expected a function");
+    var res = [];
+    for (var i = 0; i < arr.length; i++) if (truthy(fn(arr[i]))) res.push(arr[i]);
+    return res;
+  }
+  function reduce(listValue, fn, init) {
+    var arr = toList(listValue);
+    if (typeof fn !== "function") throw new Error("reduce: expected a function");
+    var acc = init;
+    for (var i = 0; i < arr.length; i++) acc = fn(acc, arr[i]);
+    return acc;
+  }
+  function len(v) {
+    if (typeof v === "string") return Array.from(v).length;
+    if (Array.isArray(v)) return v.length;
+    if (v instanceof Map) return v.size;
+    if (v === null || v === undefined) return 0;
+    throw new Error("len: expected a string, list or map");
+  }
+  function range(a, b) {
+    var ra = toRat(a), rb = toRat(b);
+    if (ra[1] !== 1n || rb[1] !== 1n) throw new Error("range: expected whole numbers");
+    var lo = Number(ra[0]), hi = Number(rb[0]);
+    if (lo > hi) throw new Error("range: min must not be greater than max");
+    var res = [];
+    for (var i = lo; i <= hi; i++) res.push(i);
+    return res;
+  }
+
+  function mapCreate(pairs) {
+    var m = new Map();
+    if (!Array.isArray(pairs)) throw new Error("map-create: expected pairs");
+    for (var i = 0; i < pairs.length; i++) {
+      var pair = pairs[i];
+      if (!Array.isArray(pair) || pair.length !== 2) throw new Error("map-create: expected key/value pairs");
+      m.set(mapKey(pair[0]), pair[1]);
+    }
+    return m;
+  }
+  function mapGet(m, key) {
+    if (!(m instanceof Map)) throw new Error("map-get: first argument must be a map");
+    var k = mapKey(key);
+    return m.has(k) ? m.get(k) : null;
+  }
+  function mapSet(m, key, value) {
+    if (!(m instanceof Map)) throw new Error("map-set: first argument must be a map");
+    m.set(mapKey(key), value);
+    return m;
+  }
+  function mapDelete(m, key) {
+    if (!(m instanceof Map)) throw new Error("map-delete: first argument must be a map");
+    m.delete(mapKey(key));
+    return m;
+  }
+  function mapKeys(m) {
+    if (!(m instanceof Map)) throw new Error("map-keys: first argument must be a map");
+    return Array.from(m.keys()).map(function (k) { return Symbol.for(k); });
+  }
+  function fromJsonValue(v) {
+    if (v === null || v === undefined) return null;
+    if (typeof v === "number") return parseNumberString(String(v));
+    if (Array.isArray(v)) {
+      var arr = [];
+      for (var i = 0; i < v.length; i++) arr.push(fromJsonValue(v[i]));
+      return arr;
+    }
+    if (typeof v === "object") {
+      var m = new Map();
+      var keys = Object.keys(v);
+      for (var j = 0; j < keys.length; j++) m.set(keys[j], fromJsonValue(v[keys[j]]));
+      return m;
+    }
+    return v;
+  }
+  function mapFromJson(s) {
+    if (typeof s !== "string") throw new Error("map-from-json: expected a string");
+    return fromJsonValue(JSON.parse(s));
+  }
+
+  function matchAlike(pattern, value) {
+    if (typeof pattern === "symbol" && symbolName(pattern) === "_") return true;
+    if (Array.isArray(pattern) && Array.isArray(value)) {
+      if (pattern.length !== value.length) return false;
+      for (var i = 0; i < pattern.length; i++) {
+        if (!matchAlike(pattern[i], value[i])) return false;
+      }
+      return true;
+    }
+    return sameValue(pattern, value);
+  }
+  function match(value, clauses) {
+    for (var i = 0; i < clauses.length; i++) {
+      if (matchAlike(clauses[i][0], value)) return clauses[i][1]();
+    }
+    return null;
+  }
+
+  function time(fn) {
+    var start = Date.now();
+    var value = fn();
+    var ms = Date.now() - start;
+    return [ms + "ms", value];
+  }
+  function timestamp() { return Math.floor(Date.now() / 1000); }
+  function sleep(ms) {
+    var end = Date.now() + Number(ms);
+    while (Date.now() < end) {}
+    return null;
+  }
+  function randomString(length) {
+    var chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    var n = Number(length);
+    var res = "";
+    for (var i = 0; i < n; i++) res += chars[Math.floor(Math.random() * chars.length)];
+    return res;
+  }
+  function randomToken(bytes) {
+    var n = Number(bytes);
+    if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+      var buf = new Uint8Array(n);
+      crypto.getRandomValues(buf);
+      return Array.from(buf).map(function (b) { return b.toString(16).padStart(2, "0"); }).join("");
+    }
+    var res = "";
+    for (var i = 0; i < n; i++) res += Math.floor(Math.random() * 256).toString(16).padStart(2, "0");
+    return res;
+  }
+  function getenv(name) {
+    if (typeof process !== "undefined" && process.env && Object.prototype.hasOwnProperty.call(process.env, name)) {
+      return process.env[name];
+    }
+    return null;
+  }
+  function read(path) {
+    if (typeof require === "function") return require("fs").readFileSync(String(path), "utf8");
+    throw new Error("read is not available in this environment");
+  }
+  function execResult(cmd, args) {
+    if (typeof require !== "function") throw new Error("exec is not available in this environment");
+    var cp = require("child_process");
+    var r = cp.spawnSync(cmd, args, { encoding: "utf8" });
+    var code = r.status === null || r.status === undefined ? -1 : r.status;
+    var stdout = (r.stdout || "").replace(/^\n+|\n+$/g, "");
+    var stderr = (r.stderr || "").replace(/^\n+|\n+$/g, "");
+    return [code, stdout, stderr];
+  }
+  function exec() {
+    var args = Array.prototype.slice.call(arguments).map(String);
+    if (args.length === 0) throw new Error("exec: expected a command");
+    return execResult(args[0], args.slice(1));
+  }
+  function execCode() { return exec.apply(null, arguments)[0]; }
+  function execStdout() { return execResult(arguments[0], Array.prototype.slice.call(arguments, 1))[1]; }
+  function execStderr() { return execResult(arguments[0], Array.prototype.slice.call(arguments, 1))[2]; }
+  function exitCode(code) {
+    var n = code === undefined ? 0 : Number(code);
+    if (typeof process !== "undefined" && process.exit) process.exit(n);
+    throw new Error("exit " + n);
+  }
+  function unsupported(name) {
+    return function () { throw new Error(name + " is not supported in the JS backend"); };
+  }
+
+  return {
+    frac: frac,
+    type: type,
+    truthy: truthy,
+    add: add, sub: sub, mul: mul, div: div, quot: quot, rem: rem,
+    lt: lt, gt: gt, lte: lte, gte: gte, eq: eq, not: not,
+    map: map, filter: filter, reduce: reduce, list: list, cons: cons,
+    car: car, cdr: cdr, push: push, len: len, range: range,
+    str: str, split: split, join: join, substring: substring,
+    replace: replace, indexOf: indexOf, contains: contains,
+    urlEncode: urlEncode, urlDecode: urlDecode, toNumber: toNumber,
+    mapCreate: mapCreate, mapGet: mapGet, mapSet: mapSet,
+    mapDelete: mapDelete, mapKeys: mapKeys, mapFromJson: mapFromJson,
+    print: print, println: println, pr: pr, prn: prn,
+    match: match, time: time, timestamp: timestamp, sleep: sleep,
+    randomString: randomString, randomToken: randomToken,
+    getenv: getenv, read: read,
+    exec: exec, execCode: execCode, execStdout: execStdout, execStderr: execStderr,
+    exit: exitCode, symbols: function () { return null; },
+    unsupported: unsupported
+  };
+})();
+`

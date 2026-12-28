@@ -44,12 +44,12 @@ func ast(this js.Value, inputs []js.Value) interface{} {
 
 func showJS(this js.Value, inputs []js.Value) interface{} {
 	milhoSrc := inputs[0].String()
-	out, err := milho.TranspileToJS(milhoSrc)
+	out, err := milho.TranspileToJSSnippet(milhoSrc)
 	if err != nil {
 		return fmt.Sprintf("Compilation Error [JavaScript Backend] @ [%s]\n", err)
 	}
 
-	return out
+	return "// Requires Milho JS runtime (emitted by: milho -cJS)\n" + out
 }
 
 func showMir(this js.Value, inputs []js.Value) interface{} {

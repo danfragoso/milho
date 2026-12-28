@@ -80,28 +80,44 @@ func RunRaw(src string) ([]mir.Expression, error) {
 	return interpreter.RunFromSession(ast, sess)
 }
 
-func TranspileToJS(src string) (string, error) {
+func parseToMIR(src string) ([]mir.Expression, error) {
 	tokens, err := tokenizer.Tokenize(src)
 	if err != nil {
-		return "", fmt.Errorf("Tokenization error: %s\n", err)
+		return nil, fmt.Errorf("Tokenization error: %s\n", err)
 	}
 
 	ast, err := parser.Parse(tokens)
 	if err != nil {
-		return "", fmt.Errorf("Parsing error: %s\n", err)
+		return nil, fmt.Errorf("Parsing error: %s\n", err)
 	}
 
-	var combinedSrc string
+	exprs := make([]mir.Expression, 0, len(ast))
 	for _, node := range ast {
 		tree, err := mir.GenerateMIR(node)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-
-		combinedSrc += compiler.TranspileJS(tree) + "\n"
+		exprs = append(exprs, tree)
 	}
+	return exprs, nil
+}
 
-	return combinedSrc, nil
+func TranspileToJS(src string) (string, error) {
+	exprs, err := parseToMIR(src)
+	if err != nil {
+		return "", err
+	}
+	return compiler.TranspileProgram(exprs)
+}
+
+// TranspileToJSSnippet returns only the generated JS statements, without the
+// runtime prelude (used by the web REPL preview).
+func TranspileToJSSnippet(src string) (string, error) {
+	exprs, err := parseToMIR(src)
+	if err != nil {
+		return "", err
+	}
+	return compiler.TranspileProgramBody(exprs)
 }
 
 func TranspileToLLVM(src string) (string, error) {
