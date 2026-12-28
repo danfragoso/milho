@@ -62,19 +62,107 @@ func jsIntLit(n int64) string {
 	return strconv.FormatInt(n, 10) + "n"
 }
 
-// mangleName maps any Milho identifier to a safe, injective JavaScript
-// identifier. Letters and digits are kept, everything else is hex-escaped.
+var builtinMangle = map[string]string{
+	"map-create":              "mapCreate",
+	"map-get":                 "mapGet",
+	"map-set":                 "mapSet",
+	"map-delete":              "mapDelete",
+	"map-keys":                "mapKeys",
+	"map-from-json":           "mapFromJson",
+	"index-of":                "indexOf",
+	"url-encode":              "urlEncode",
+	"url-decode":              "urlDecode",
+	"random-string":           "randomString",
+	"random-token":            "randomToken",
+	"exec-code":               "execCode",
+	"exec-stdout":             "execStdout",
+	"exec-stderr":             "execStderr",
+	"to-number":               "toNumber",
+	"http-fetch":              "httpFetch",
+	"geoip-lookup":            "geoipLookup",
+	"hmac-sha256":             "hmacSha256",
+	"secure-equal":            "secureEqual",
+	"http-server-create":      "httpServerCreate",
+	"http-server-route":       "httpServerRoute",
+	"http-server-start":       "httpServerStart",
+	"http-server-start-async": "httpServerStartAsync",
+	"http-server-stop":        "httpServerStop",
+	"http-request-method":     "httpRequestMethod",
+	"http-request-path":       "httpRequestPath",
+	"http-request-headers":    "httpRequestHeaders",
+	"http-request-body":       "httpRequestBody",
+	"http-request-query":      "httpRequestQuery",
+	"http-response-status":    "httpResponseStatus",
+	"http-response-header":    "httpResponseHeader",
+	"http-response-body":      "httpResponseBody",
+	"http-response-json":      "httpResponseJson",
+	"tcp-connect":             "tcpConnect",
+	"tcp-write":               "tcpWrite",
+	"tcp-read":                "tcpRead",
+	"tcp-read-line":           "tcpReadLine",
+	"tcp-close":               "tcpClose",
+	"Number?":                 "isNumber",
+	"String?":                 "isString",
+	"Bool?":                   "isBool",
+	"Symbol?":                 "isSymbol",
+}
+
+var jsReserved = map[string]bool{
+	"break": true, "case": true, "catch": true, "class": true, "const": true,
+	"continue": true, "debugger": true, "default": true, "delete": true, "do": true,
+	"else": true, "enum": true, "export": true, "extends": true, "false": true,
+	"finally": true, "for": true, "function": true, "if": true, "import": true,
+	"in": true, "instanceof": true, "let": true, "new": true, "null": true,
+	"return": true, "super": true, "switch": true, "this": true, "throw": true,
+	"true": true, "try": true, "typeof": true, "var": true, "void": true,
+	"while": true, "with": true, "yield": true, "implements": true, "interface": true,
+	"package": true, "private": true, "protected": true, "public": true, "static": true,
+}
+
+// mangleName maps a Milho identifier to a readable JavaScript identifier.
 func mangleName(name string) string {
+	if mapped, ok := builtinMangle[name]; ok {
+		return mapped
+	}
+	if strings.HasPrefix(name, "+") && len(name) > 1 {
+		name = name[1:]
+	}
 	var b strings.Builder
-	b.WriteString("m_")
-	for _, r := range name {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+	for i, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r == '_', r == '$':
 			b.WriteRune(r)
-		} else {
+		case r >= '0' && r <= '9' && i > 0:
+			b.WriteRune(r)
+		case r == '-':
+			b.WriteByte('_')
+		case r == '?':
+			b.WriteString("_p")
+		case r == '!':
+			b.WriteString("_not")
+		default:
 			fmt.Fprintf(&b, "_x%x_", r)
 		}
 	}
-	return b.String()
+	out := b.String()
+	if out == "" || (out[0] >= '0' && out[0] <= '9') {
+		out = "_" + out
+	}
+	if jsReserved[out] || out == "__m" {
+		out = "_" + out
+	}
+	return out
+}
+
+func indentLines(code, prefix string) string {
+	if code == "" {
+		return ""
+	}
+	lines := strings.Split(code, "\n")
+	for i := range lines {
+		lines[i] = prefix + lines[i]
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (c *jsCompiler) builtinAliases() string {
@@ -360,9 +448,9 @@ func (c *jsCompiler) iife(exprs []mir.Expression) (string, error) {
 		return "", err
 	}
 	var b strings.Builder
-	b.WriteString("(function () {\n")
+	b.WriteString("(() => {\n")
 	for _, stmt := range stmts {
-		b.WriteString("  " + stmt + "\n")
+		b.WriteString("  " + indentLines(stmt, "  ") + "\n")
 	}
 	b.WriteString("  return " + result + ";\n")
 	b.WriteString("})()")
@@ -515,7 +603,7 @@ func (c *jsCompiler) ifExpr(params []mir.Expression) (string, error) {
 			return "", err
 		}
 	}
-	return "(__m.truthy(" + cond + ") ? (" + thenExpr + ") : (" + elseExpr + "))", nil
+	return "(__m.truthy(" + cond + ") ? " + thenExpr + " : " + elseExpr + ")", nil
 }
 
 func (c *jsCompiler) letExpr(params []mir.Expression) (string, error) {
@@ -531,7 +619,7 @@ func (c *jsCompiler) letExpr(params []mir.Expression) (string, error) {
 	}
 
 	var b strings.Builder
-	b.WriteString("(function () {\n")
+	b.WriteString("(() => {\n")
 	var seen = map[string]bool{}
 	for i := 0; i < len(bindings); i += 2 {
 		if bindings[i].Type() != mir.SymbolExpr {
@@ -546,7 +634,7 @@ func (c *jsCompiler) letExpr(params []mir.Expression) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		fmt.Fprintf(&b, "  let %s = %s;\n", mangleName(name), val)
+		fmt.Fprintf(&b, "  let %s = %s;\n", mangleName(name), indentLines(val, "    "))
 	}
 
 	stmts, result, err := c.block([]mir.Expression{params[1]})
@@ -554,7 +642,7 @@ func (c *jsCompiler) letExpr(params []mir.Expression) (string, error) {
 		return "", err
 	}
 	for _, stmt := range stmts {
-		b.WriteString("  " + stmt + "\n")
+		b.WriteString("  " + indentLines(stmt, "  ") + "\n")
 	}
 	b.WriteString("  return " + result + ";\n")
 	b.WriteString("})()")
@@ -586,7 +674,7 @@ func (c *jsCompiler) matchExpr(params []mir.Expression) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		clauses = append(clauses, "["+pat+", function () { return "+res+"; }]")
+		clauses = append(clauses, "["+pat+", () => ("+res+")]")
 	}
 	return "__m.match(" + value + ", [" + strings.Join(clauses, ", ") + "])", nil
 }
@@ -611,7 +699,7 @@ func (c *jsCompiler) mapCreateExpr(params []mir.Expression) (string, error) {
 		}
 		pairs = append(pairs, "["+jsString(key)+", "+val+"]")
 	}
-	return "__m.mapCreate([" + strings.Join(pairs, ", ") + "])", nil
+	return "new Map([" + strings.Join(pairs, ", ") + "])", nil
 }
 
 func (c *jsCompiler) quoted(expr mir.Expression) (string, error) {
@@ -778,21 +866,53 @@ func (c *jsCompiler) function(forms []mir.Expression) (string, error) {
 		}
 	}
 
-	var b strings.Builder
-	b.WriteString("function () {\n")
-	b.WriteString("  var __args = Array.prototype.slice.call(arguments);\n")
-
-	for _, a := range fixed {
-		fmt.Fprintf(&b, "  if (__args.length === %d) {\n", len(a.params))
+	// Single-arity functions compile to ordinary concise arrow functions.
+	if len(arities) == 1 {
+		a := arities[0]
+		params := make([]string, 0, len(a.params))
 		for i, p := range a.params {
-			fmt.Fprintf(&b, "    var %s = __args[%d];\n", mangleName(p), i)
+			name := mangleName(p)
+			if a.variadic && i == len(a.params)-1 {
+				name = "..." + name
+			}
+			params = append(params, name)
+		}
+		sig := "(" + strings.Join(params, ", ") + ")"
+		stmts, result, err := c.block([]mir.Expression{a.body})
+		if err != nil {
+			return "", err
+		}
+		if len(stmts) == 0 {
+			return sig + " => " + result, nil
+		}
+		var b strings.Builder
+		b.WriteString(sig + " => {\n")
+		for _, stmt := range stmts {
+			b.WriteString("  " + indentLines(stmt, "  ") + "\n")
+		}
+		b.WriteString("  return " + result + ";\n")
+		b.WriteString("}")
+		return b.String(), nil
+	}
+
+	// Multi-arity functions dispatch on arguments.length.
+	var b strings.Builder
+	b.WriteString("(...args) => {\n")
+	for _, a := range fixed {
+		fmt.Fprintf(&b, "  if (args.length === %d) {\n", len(a.params))
+		if len(a.params) > 0 {
+			names := make([]string, len(a.params))
+			for i, p := range a.params {
+				names[i] = mangleName(p)
+			}
+			fmt.Fprintf(&b, "    const [%s] = args;\n", strings.Join(names, ", "))
 		}
 		stmts, result, err := c.block([]mir.Expression{a.body})
 		if err != nil {
 			return "", err
 		}
 		for _, stmt := range stmts {
-			b.WriteString("    " + stmt + "\n")
+			b.WriteString("    " + indentLines(stmt, "    ") + "\n")
 		}
 		b.WriteString("    return " + result + ";\n")
 		b.WriteString("  }\n")
@@ -801,26 +921,35 @@ func (c *jsCompiler) function(forms []mir.Expression) (string, error) {
 	for _, a := range variadic {
 		fixedCount := len(a.params) - 1
 		if fixedCount == 0 {
-			b.WriteString("  if (true) {\n")
+			b.WriteString("  {\n")
 		} else {
-			fmt.Fprintf(&b, "  if (__args.length >= %d) {\n", fixedCount)
+			fmt.Fprintf(&b, "  if (args.length >= %d) {\n", fixedCount)
 		}
-		for i := 0; i < fixedCount; i++ {
-			fmt.Fprintf(&b, "    var %s = __args[%d];\n", mangleName(a.params[i]), i)
+		if fixedCount > 0 {
+			names := make([]string, fixedCount)
+			for i := 0; i < fixedCount; i++ {
+				names[i] = mangleName(a.params[i])
+			}
+			fmt.Fprintf(&b, "    const [%s] = args;\n", strings.Join(names, ", "))
 		}
-		fmt.Fprintf(&b, "    var %s = __args.slice(%d);\n", mangleName(a.params[fixedCount]), fixedCount)
+		restName := mangleName(a.params[fixedCount])
+		if fixedCount == 0 {
+			fmt.Fprintf(&b, "    const %s = args;\n", restName)
+		} else {
+			fmt.Fprintf(&b, "    const %s = args.slice(%d);\n", restName, fixedCount)
+		}
 		stmts, result, err := c.block([]mir.Expression{a.body})
 		if err != nil {
 			return "", err
 		}
 		for _, stmt := range stmts {
-			b.WriteString("    " + stmt + "\n")
+			b.WriteString("    " + indentLines(stmt, "    ") + "\n")
 		}
 		b.WriteString("    return " + result + ";\n")
 		b.WriteString("  }\n")
 	}
 
-	b.WriteString("  throw new Error(\"Wrong number of arguments: \" + __args.length);\n")
+	b.WriteString("  throw new Error(\"Wrong number of arguments: \" + args.length);\n")
 	b.WriteString("}")
 	return b.String(), nil
 }
