@@ -281,6 +281,7 @@ func (c *jsCompiler) builtinAliases() string {
 		{"Feike", "false"},
 		// Runtime helpers used by generated expressions.
 		{"truthy", "__m.truthy"},
+		{"same", "__m.same"},
 		{"add", "__m.add"},
 		{"sub", "__m.sub"},
 		{"mul", "__m.mul"},
@@ -563,6 +564,14 @@ func (c *jsCompiler) list(es []mir.Expression) (string, error) {
 			return c.matchExpr(es[1:])
 		case "map-create":
 			return c.mapCreateExpr(es[1:])
+		case "list":
+			args, err := c.args(es[1:])
+			if err != nil {
+				return "", err
+			}
+			return "[" + args + "]", nil
+		case "map-get":
+			return c.mapGetExpr(es[1:])
 		case "time":
 			if len(es) == 1 {
 				// Some older examples use (time) as a clock value.
@@ -580,7 +589,34 @@ func (c *jsCompiler) list(es []mir.Expression) (string, error) {
 			return "null", nil
 		}
 
-		// Operators map directly to runtime functions.
+		if name == "!" && len(es) == 2 {
+			arg, err := c.expr(es[1])
+			if err != nil {
+				return "", err
+			}
+			if isBooleanForm(es[1]) {
+				if isValidJSIdent(arg) || strings.HasPrefix(arg, "(") {
+					return "!" + arg, nil
+				}
+				return "!(" + arg + ")", nil
+			}
+			return "not(" + arg + ")", nil
+		}
+
+		// Two-argument comparisons map to native JS operators.
+		if cmpOp, ok := map[string]string{"<": "<", ">": ">", "<=": "<=", ">=": ">="}[name]; ok && len(es) == 3 {
+			left, err := c.expr(es[1])
+			if err != nil {
+				return "", err
+			}
+			right, err := c.expr(es[2])
+			if err != nil {
+				return "", err
+			}
+			return parenIfNeeded(left) + " " + cmpOp + " " + parenIfNeeded(right), nil
+		}
+
+		// Remaining operators map to runtime helpers.
 		ops := map[string]string{
 			"+": "add", "-": "sub", "*": "mul", "/": "div",
 			"<": "lt", ">": "gt", "<=": "lte", ">=": "gte",
@@ -597,12 +633,11 @@ func (c *jsCompiler) list(es []mir.Expression) (string, error) {
 		// Everything else is a normal call through the symbol binding, so
 		// user-defined names can shadow builtins (like examples/hello.milho).
 		paramExprs := es[1:]
-		if (name == "map-get" || name == "map-set" || name == "map-delete") && len(paramExprs) >= 2 {
+		if (name == "map-set" || name == "map-delete") && len(paramExprs) >= 2 {
 			// Map keys normalize symbols and strings to the same key; emit
 			// quoted symbols as plain readable strings in key position.
 			if key, ok := quotedSymbolName(paramExprs[1]); ok {
 				paramExprs = append([]mir.Expression{}, paramExprs...)
-				// Replace by a synthetic string expression for compilation.
 				strExpr, _ := mir.CreateStringExpression(key)
 				paramExprs[1] = strExpr
 			}
@@ -659,6 +694,9 @@ func (c *jsCompiler) ifExpr(params []mir.Expression) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if !isBooleanForm(params[0]) {
+		cond = "truthy(" + cond + ")"
+	}
 	thenExpr, err := c.expr(params[1])
 	if err != nil {
 		return "", err
@@ -670,7 +708,7 @@ func (c *jsCompiler) ifExpr(params []mir.Expression) (string, error) {
 			return "", err
 		}
 	}
-	return "(truthy(" + cond + ") ? " + thenExpr + " : " + elseExpr + ")", nil
+	return "(" + cond + " ? " + thenExpr + " : " + elseExpr + ")", nil
 }
 
 func (c *jsCompiler) letExpr(params []mir.Expression) (string, error) {
@@ -724,15 +762,81 @@ func (c *jsCompiler) matchExpr(params []mir.Expression) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	clauses := make([]string, 0, len(params)-1)
-	for _, clause := range params[1:] {
-		if clause.Type() != mir.ListExpr {
+
+	// Try to lower simple scalar matches to a native JS conditional chain.
+	scalar := true
+	type clause struct {
+		pattern  mir.Expression
+		result   string
+		literal  string
+		wildcard bool
+	}
+	clauses := make([]clause, 0, len(params)-1)
+	for _, cl := range params[1:] {
+		if cl.Type() != mir.ListExpr {
 			return "", fmt.Errorf("match: each option must be a (pattern result) list")
 		}
-		es := clause.(*mir.ListExpression).Expressions
+		es := cl.(*mir.ListExpression).Expressions
 		if len(es) != 2 {
 			return "", fmt.Errorf("match: each option must have a pattern and a result")
 		}
+		pat := es[0]
+		result, err := c.expr(es[1])
+		if err != nil {
+			return "", err
+		}
+		if pat.Type() == mir.SymbolExpr && pat.(*mir.SymbolExpression).Identifier == "_" {
+			clauses = append(clauses, clause{result: result, wildcard: true})
+			continue
+		}
+		lit, ok := literalScalarPattern(pat)
+		if !ok {
+			scalar = false
+			break
+		}
+		clauses = append(clauses, clause{pattern: pat, result: result, literal: lit})
+	}
+
+	if scalar {
+		// Build a native strict-equality conditional chain. Evaluate a complex
+		// match value once by binding it in an arrow wrapper.
+		valCode := value
+		wrap := false
+		if !simpleValueExpr(params[0]) {
+			valCode = "__matchValue"
+			wrap = true
+		}
+		var b strings.Builder
+		b.WriteString("(")
+		closed := false
+		for _, cl := range clauses {
+			if cl.wildcard {
+				b.WriteString(cl.result)
+				b.WriteString(")")
+				closed = true
+				break
+			}
+			b.WriteString(valCode)
+			b.WriteString(" === ")
+			b.WriteString(cl.literal)
+			b.WriteString(" ? ")
+			b.WriteString(cl.result)
+			b.WriteString(" : ")
+		}
+		if !closed {
+			b.WriteString("null)")
+		}
+		chain := b.String()
+		if wrap {
+			return "((__matchValue) => " + chain + ")(" + value + ")", nil
+		}
+		return chain, nil
+	}
+
+	// Fallback for structural/list patterns: runtime matcher with lazy branches.
+	compileClauses := make([]string, 0, len(params)-1)
+	for _, cl := range params[1:] {
+		es := cl.(*mir.ListExpression).Expressions
 		pat, err := c.quoted(es[0])
 		if err != nil {
 			return "", err
@@ -741,13 +845,13 @@ func (c *jsCompiler) matchExpr(params []mir.Expression) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		clauses = append(clauses, "["+pat+", () => "+res+"]")
+		compileClauses = append(compileClauses, "["+pat+", () => "+arrowBody(res)+"]")
 	}
-	return "match(" + value + ", [" + strings.Join(clauses, ", ") + "])", nil
+	return "match(" + value + ", [" + strings.Join(compileClauses, ", ") + "])", nil
 }
 
 func (c *jsCompiler) mapCreateExpr(params []mir.Expression) (string, error) {
-	pairs := make([]string, 0, len(params))
+	entries := make([]string, 0, len(params))
 	for _, param := range params {
 		if param.Type() != mir.ListExpr {
 			return "", fmt.Errorf("map-create: each entry must be a (key value) list")
@@ -764,9 +868,36 @@ func (c *jsCompiler) mapCreateExpr(params []mir.Expression) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		pairs = append(pairs, "["+jsString(key)+", "+val+"]")
+		if isValidJSIdent(key) && val == key && key != "__proto__" {
+			entries = append(entries, key)
+		} else {
+			entries = append(entries, propertyKey(key)+": "+val)
+		}
 	}
-	return "new Map([" + strings.Join(pairs, ", ") + "])", nil
+	return "{" + strings.Join(entries, ", ") + "}", nil
+}
+
+func (c *jsCompiler) mapGetExpr(params []mir.Expression) (string, error) {
+	if len(params) != 2 {
+		return "", fmt.Errorf("map-get: expected a map and a key")
+	}
+	obj, err := c.expr(params[0])
+	if err != nil {
+		return "", err
+	}
+	key := ""
+	if name, ok := quotedSymbolName(params[1]); ok {
+		key = name
+	} else if params[1].Type() == mir.StringExpr {
+		key = params[1].(*mir.StringExpression).Val
+	} else {
+		keyCode, err := c.expr(params[1])
+		if err != nil {
+			return "", err
+		}
+		return "mapGet(" + obj + ", " + keyCode + ")", nil
+	}
+	return memberAccess(obj, key), nil
 }
 
 func (c *jsCompiler) quoted(expr mir.Expression) (string, error) {
@@ -950,7 +1081,7 @@ func (c *jsCompiler) function(forms []mir.Expression) (string, error) {
 			return "", err
 		}
 		if len(stmts) == 0 {
-			return sig + " => " + result, nil
+			return sig + " => " + arrowBody(result), nil
 		}
 		var b strings.Builder
 		b.WriteString(sig + " => {\n")
@@ -965,23 +1096,27 @@ func (c *jsCompiler) function(forms []mir.Expression) (string, error) {
 	// Multi-arity functions dispatch on arguments.length.
 	var b strings.Builder
 	b.WriteString("(...args) => {\n")
-	for _, a := range fixed {
-		fmt.Fprintf(&b, "  if (args.length === %d) {\n", len(a.params))
-		if len(a.params) > 0 {
-			names := make([]string, len(a.params))
-			for i, p := range a.params {
-				names[i] = mangleName(p)
+	if len(fixed) > 0 {
+		b.WriteString("  switch (args.length) {\n")
+		for _, a := range fixed {
+			fmt.Fprintf(&b, "    case %d: {\n", len(a.params))
+			if len(a.params) > 0 {
+				names := make([]string, len(a.params))
+				for i, p := range a.params {
+					names[i] = mangleName(p)
+				}
+				fmt.Fprintf(&b, "      const [%s] = args;\n", strings.Join(names, ", "))
 			}
-			fmt.Fprintf(&b, "    const [%s] = args;\n", strings.Join(names, ", "))
+			stmts, result, err := c.block([]mir.Expression{a.body})
+			if err != nil {
+				return "", err
+			}
+			for _, stmt := range stmts {
+				b.WriteString(indentLines(stmt, "      ") + "\n")
+			}
+			b.WriteString(returnLine("      ", result) + "\n")
+			b.WriteString("    }\n")
 		}
-		stmts, result, err := c.block([]mir.Expression{a.body})
-		if err != nil {
-			return "", err
-		}
-		for _, stmt := range stmts {
-			b.WriteString(indentLines(stmt, "    ") + "\n")
-		}
-		b.WriteString(returnLine("    ", result) + "\n")
 		b.WriteString("  }\n")
 	}
 
@@ -1021,6 +1156,103 @@ func (c *jsCompiler) function(forms []mir.Expression) (string, error) {
 	return b.String(), nil
 }
 
+func isValidJSIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if i == 0 {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || r == '$') {
+				return false
+			}
+			continue
+		}
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '$') {
+			return false
+		}
+	}
+	return true
+}
+
+func isBooleanForm(expr mir.Expression) bool {
+	switch expr.Type() {
+	case mir.BooleanExpr:
+		return true
+	case mir.ListExpr:
+		head, ok := formHead(expr)
+		if !ok {
+			return false
+		}
+		switch head {
+		case "=", "!", "<", ">", "<=", ">=", "contains", "Number?", "String?", "Bool?", "Symbol?":
+			return true
+		}
+	}
+	return false
+}
+
+func memberAccess(obj, key string) string {
+	base := obj
+	if !isValidJSIdent(base) {
+		base = "(" + base + ")"
+	}
+	if isValidJSIdent(key) {
+		return base + "." + key
+	}
+	return base + "[" + jsString(key) + "]"
+}
+
+func propertyKey(key string) string {
+	if isValidJSIdent(key) {
+		return key
+	}
+	return jsString(key)
+}
+
+func parenIfNeeded(code string) string {
+	if strings.Contains(code, "?") || strings.Contains(code, "\n") {
+		return "(" + code + ")"
+	}
+	return code
+}
+
+func arrowBody(code string) string {
+	trimmed := strings.TrimSpace(code)
+	if strings.HasPrefix(trimmed, "{") {
+		return "(" + code + ")"
+	}
+	return code
+}
+
+func literalScalarPattern(expr mir.Expression) (string, bool) {
+	switch expr.Type() {
+	case mir.StringExpr:
+		return jsString(expr.(*mir.StringExpression).Val), true
+	case mir.NumberExpr:
+		n := expr.(*mir.NumberExpression)
+		if n.Denominator != 1 {
+			return "", false
+		}
+		return jsIntLit(n.Numerator), true
+	case mir.BooleanExpr:
+		if expr.(*mir.BooleanExpression).Val {
+			return "true", true
+		}
+		return "false", true
+	case mir.SymbolExpr:
+		return "Symbol.for(" + jsString(expr.(*mir.SymbolExpression).Identifier) + ")", true
+	}
+	return "", false
+}
+
+func simpleValueExpr(expr mir.Expression) bool {
+	switch expr.Type() {
+	case mir.SymbolExpr, mir.StringExpr, mir.NumberExpr, mir.BooleanExpr:
+		return true
+	}
+	return false
+}
+
 const runtimeJS = `// --- Milho JS runtime ---
 var __m = (function () {
   "use strict";
@@ -1045,7 +1277,7 @@ var __m = (function () {
     var g = gcdBig(n, d);
     if (g !== 0n) { n = n / g; d = d / g; }
     if (d === 1n) return safeBig(n);
-    return { __milho_frac: true, n: n, d: d };
+    return { __milho_frac: true, n: n, d: d, valueOf: function () { return Number(n) / Number(d); }, toString: function () { return n.toString() + "/" + d.toString(); } };
   }
   function frac(n, d) { return normFrac(BigInt(n), BigInt(d)); }
 
@@ -1080,10 +1312,13 @@ var __m = (function () {
     return String(v);
   }
 
+  function isMap(v) {
+    return v !== null && v !== undefined && typeof v === "object" && !Array.isArray(v) && !isFrac(v);
+  }
   function typeName(v) {
     if (v === null || v === undefined) return "Nil";
     if (Array.isArray(v)) return "List";
-    if (v instanceof Map) return "Map";
+    if (isMap(v)) return "Map";
     if (isFrac(v) || typeof v === "number" || typeof v === "bigint") return "Number";
     if (typeof v === "boolean") return "Boolean";
     if (typeof v === "string") return "String";
@@ -1119,10 +1354,10 @@ var __m = (function () {
     if (typeof v === "symbol") return symbolName(v);
     if (typeof v === "function") return "fn@";
     if (Array.isArray(v)) return "(" + v.map(valueString).join(" ") + ")";
-    if (v instanceof Map) {
-      var keys = Array.from(v.keys()).sort();
+    if (isMap(v)) {
+      var keys = Object.keys(v).sort();
       var parts = [];
-      for (var i = 0; i < keys.length; i++) parts.push(keys[i] + " " + valueString(v.get(keys[i])));
+      for (var i = 0; i < keys.length; i++) parts.push(keys[i] + " " + valueString(v[keys[i]]));
       return "{" + parts.join(" ") + "}";
     }
     return String(v);
@@ -1177,12 +1412,13 @@ var __m = (function () {
       for (var i = 0; i < a.length; i++) if (!sameValue(a[i], b[i])) return false;
       return true;
     }
-    if (a instanceof Map && b instanceof Map) {
-      if (a.size !== b.size) return false;
-      var keys = Array.from(a.keys());
-      for (var j = 0; j < keys.length; j++) {
-        if (!b.has(keys[j])) return false;
-        if (!sameValue(a.get(keys[j]), b.get(keys[j]))) return false;
+    if (isMap(a) && isMap(b)) {
+      var ak = Object.keys(a), bk = Object.keys(b);
+      if (ak.length !== bk.length) return false;
+      for (var j = 0; j < ak.length; j++) {
+        var k = ak[j];
+        if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+        if (!sameValue(a[k], b[k])) return false;
       }
       return true;
     }
@@ -1388,7 +1624,7 @@ var __m = (function () {
   function len(v) {
     if (typeof v === "string") return Array.from(v).length;
     if (Array.isArray(v)) return v.length;
-    if (v instanceof Map) return v.size;
+    if (isMap(v)) return Object.keys(v).length;
     if (v === null || v === undefined) return 0;
     throw new Error("len: expected a string, list or map");
   }
@@ -1402,34 +1638,37 @@ var __m = (function () {
     return res;
   }
 
+  function setMapKey(m, k, value) {
+    Object.defineProperty(m, k, { value: value, enumerable: true, writable: true, configurable: true });
+  }
   function mapCreate(pairs) {
-    var m = new Map();
+    var m = {};
     if (!Array.isArray(pairs)) throw new Error("map-create: expected pairs");
     for (var i = 0; i < pairs.length; i++) {
       var pair = pairs[i];
       if (!Array.isArray(pair) || pair.length !== 2) throw new Error("map-create: expected key/value pairs");
-      m.set(mapKey(pair[0]), pair[1]);
+      setMapKey(m, mapKey(pair[0]), pair[1]);
     }
     return m;
   }
   function mapGet(m, key) {
-    if (!(m instanceof Map)) throw new Error("map-get: first argument must be a map");
+    if (!isMap(m)) throw new Error("map-get: first argument must be a map");
     var k = mapKey(key);
-    return m.has(k) ? m.get(k) : null;
+    return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null;
   }
   function mapSet(m, key, value) {
-    if (!(m instanceof Map)) throw new Error("map-set: first argument must be a map");
-    m.set(mapKey(key), value);
+    if (!isMap(m)) throw new Error("map-set: first argument must be a map");
+    setMapKey(m, mapKey(key), value);
     return m;
   }
   function mapDelete(m, key) {
-    if (!(m instanceof Map)) throw new Error("map-delete: first argument must be a map");
-    m.delete(mapKey(key));
+    if (!isMap(m)) throw new Error("map-delete: first argument must be a map");
+    delete m[mapKey(key)];
     return m;
   }
   function mapKeys(m) {
-    if (!(m instanceof Map)) throw new Error("map-keys: first argument must be a map");
-    return Array.from(m.keys()).map(function (k) { return Symbol.for(k); });
+    if (!isMap(m)) throw new Error("map-keys: first argument must be a map");
+    return Object.keys(m).map(function (k) { return Symbol.for(k); });
   }
   function fromJsonValue(v) {
     if (v === null || v === undefined) return null;
@@ -1440,9 +1679,9 @@ var __m = (function () {
       return arr;
     }
     if (typeof v === "object") {
-      var m = new Map();
+      var m = {};
       var keys = Object.keys(v);
-      for (var j = 0; j < keys.length; j++) m.set(keys[j], fromJsonValue(v[keys[j]]));
+      for (var j = 0; j < keys.length; j++) setMapKey(m, keys[j], fromJsonValue(v[keys[j]]));
       return m;
     }
     return v;
@@ -1541,7 +1780,7 @@ var __m = (function () {
     type: type,
     truthy: truthy,
     add: add, sub: sub, mul: mul, div: div, quot: quot, rem: rem,
-    lt: lt, gt: gt, lte: lte, gte: gte, eq: eq, not: not,
+    lt: lt, gt: gt, lte: lte, gte: gte, eq: eq, not: not, same: sameValue,
     map: map, filter: filter, reduce: reduce, list: list, cons: cons,
     car: car, cdr: cdr, push: push, len: len, range: range,
     str: str, split: split, join: join, substring: substring,
