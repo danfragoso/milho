@@ -13,7 +13,7 @@ import (
 // JavaScript program. The runtime prelude is emitted once, followed by the
 // program statements.
 func TranspileProgram(exprs []mir.Expression) (string, error) {
-	c := &jsCompiler{}
+	c := &jsCompiler{risk: map[string]bool{}}
 	body, err := c.program(exprs)
 	if err != nil {
 		return "", err
@@ -34,7 +34,7 @@ func TranspileProgram(exprs []mir.Expression) (string, error) {
 // TranspileProgramBody emits only the generated program statements, without
 // the runtime prelude. Useful for REPL previews and embedding.
 func TranspileProgramBody(exprs []mir.Expression) (string, error) {
-	c := &jsCompiler{}
+	c := &jsCompiler{risk: map[string]bool{}}
 	return c.program(exprs)
 }
 
@@ -48,7 +48,125 @@ func TranspileJS(expr mir.Expression) string {
 	return out
 }
 
-type jsCompiler struct{}
+type jsCompiler struct {
+	risk map[string]bool
+}
+
+func cloneRisk(in map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func (c *jsCompiler) fnResultRisk(forms []mir.Expression, env map[string]bool) bool {
+	arities, err := parseArities(forms)
+	if err != nil {
+		return false
+	}
+	for _, a := range arities {
+		local := cloneRisk(env)
+		for _, p := range a.params {
+			local[strings.TrimPrefix(p, "+")] = false
+		}
+		if c.fractionRisk(a.body, local) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *jsCompiler) fractionRisk(expr mir.Expression, env map[string]bool) bool {
+	switch expr.Type() {
+	case mir.NumberExpr:
+		return expr.(*mir.NumberExpression).Denominator != 1
+	case mir.SymbolExpr:
+		return env[expr.(*mir.SymbolExpression).Identifier]
+	case mir.ListExpr:
+		es := expr.(*mir.ListExpression).Expressions
+		if len(es) == 0 {
+			return false
+		}
+		head, ok := formHead(expr)
+		if !ok {
+			return false
+		}
+		switch head {
+		case "/":
+			return true
+		case "+", "-", "*", "quot", "rem":
+			for _, e := range es[1:] {
+				if c.fractionRisk(e, env) {
+					return true
+				}
+			}
+			return false
+		case "let":
+			if len(es) != 3 || es[1].Type() != mir.ListExpr {
+				return false
+			}
+			local := cloneRisk(env)
+			bindings := es[1].(*mir.ListExpression).Expressions
+			for i := 0; i+1 < len(bindings); i += 2 {
+				if bindings[i].Type() == mir.SymbolExpr {
+					name := bindings[i].(*mir.SymbolExpression).Identifier
+					local[name] = c.fractionRisk(bindings[i+1], local)
+				}
+			}
+			return c.fractionRisk(es[2], local)
+		case "do":
+			local := cloneRisk(env)
+			result := false
+			for _, e := range es[1:] {
+				if h, ok := formHead(e); ok && h == "def" {
+					def := e.(*mir.ListExpression).Expressions
+					if len(def) == 3 && def[1].Type() == mir.SymbolExpr {
+						name := def[1].(*mir.SymbolExpression).Identifier
+						local[name] = c.fractionRisk(def[2], local)
+					}
+					result = false
+				} else {
+					result = c.fractionRisk(e, local)
+				}
+			}
+			return result
+		case "if":
+			if len(es) >= 2 && c.fractionRisk(es[1], env) {
+				return true
+			}
+			if len(es) == 4 && c.fractionRisk(es[2], env) {
+				return true
+			}
+			return false
+		case "match":
+			for _, cl := range es[2:] {
+				if cl.Type() == mir.ListExpr {
+					ce := cl.(*mir.ListExpression).Expressions
+					if len(ce) == 2 && c.fractionRisk(ce[1], env) {
+						return true
+					}
+				}
+			}
+			return false
+		case "map", "filter", "reduce":
+			if len(es) >= 3 {
+				if isForm(es[2], "fn") {
+					forms := es[2].(*mir.ListExpression).Expressions[1:]
+					if c.fnResultRisk(forms, env) {
+						return true
+					}
+				}
+			}
+			if head == "reduce" && len(es) == 4 && c.fractionRisk(es[3], env) {
+				return true
+			}
+			return false
+		}
+		return env[head]
+	}
+	return false
+}
 
 func jsString(s string) string {
 	b, _ := json.Marshal(s)
@@ -382,18 +500,36 @@ func (c *jsCompiler) program(exprs []mir.Expression) (string, error) {
 }
 
 func (c *jsCompiler) defStatement(expr mir.Expression) (string, error) {
-	name, value, err := c.parseDef(expr)
+	es := expr.(*mir.ListExpression).Expressions
+	if len(es) != 3 {
+		return "", fmt.Errorf("def: expected a name and a value")
+	}
+	if es[1].Type() != mir.SymbolExpr {
+		return "", fmt.Errorf("def: first argument must be a symbol")
+	}
+	name := es[1].(*mir.SymbolExpression).Identifier
+	value, err := c.expr(es[2])
 	if err != nil {
 		return "", err
 	}
+	c.risk[name] = c.fractionRisk(es[2], c.risk)
 	return "var " + mangleName(name) + " = " + value + ";", nil
 }
 
 func (c *jsCompiler) defnStatement(expr mir.Expression) (string, error) {
-	name, fn, err := c.parseDefn(expr)
+	es := expr.(*mir.ListExpression).Expressions
+	if len(es) < 3 {
+		return "", fmt.Errorf("defn: expected a name and a body")
+	}
+	if es[1].Type() != mir.SymbolExpr {
+		return "", fmt.Errorf("defn: first argument must be a symbol")
+	}
+	name := es[1].(*mir.SymbolExpression).Identifier
+	fn, err := c.function(es[2:])
 	if err != nil {
 		return "", err
 	}
+	c.risk[name] = c.fnResultRisk(es[2:], c.risk)
 	return "var " + mangleName(name) + " = " + fn + ";", nil
 }
 
@@ -446,7 +582,7 @@ func (c *jsCompiler) block(raw []mir.Expression) ([]string, string, error) {
 				}
 				stmts = append(stmts, stmt)
 				if last {
-					name, _, _ := c.parseDef(expr)
+					name := expr.(*mir.ListExpression).Expressions[1].(*mir.SymbolExpression).Identifier
 					result = "Symbol.for(" + jsString(name) + ")"
 				}
 				continue
@@ -457,7 +593,7 @@ func (c *jsCompiler) block(raw []mir.Expression) ([]string, string, error) {
 				}
 				stmts = append(stmts, stmt)
 				if last {
-					name, _, _ := c.parseDefn(expr)
+					name := expr.(*mir.ListExpression).Expressions[1].(*mir.SymbolExpression).Identifier
 					result = mangleName(name)
 				}
 				continue
@@ -486,6 +622,9 @@ func (c *jsCompiler) block(raw []mir.Expression) ([]string, string, error) {
 }
 
 func (c *jsCompiler) iife(exprs []mir.Expression) (string, error) {
+	oldRisk := c.risk
+	c.risk = cloneRisk(oldRisk)
+	defer func() { c.risk = oldRisk }()
 	stmts, result, err := c.block(exprs)
 	if err != nil {
 		return "", err
@@ -589,6 +728,10 @@ func (c *jsCompiler) list(es []mir.Expression) (string, error) {
 			return "null", nil
 		}
 
+		if handled, code, err := c.nativeCollectionExpr(name, es[1:]); handled {
+			return code, err
+		}
+
 		if name == "!" && len(es) == 2 {
 			arg, err := c.expr(es[1])
 			if err != nil {
@@ -601,6 +744,28 @@ func (c *jsCompiler) list(es []mir.Expression) (string, error) {
 				return "!(" + arg + ")", nil
 			}
 			return "not(" + arg + ")", nil
+		}
+
+		// Arithmetic and quot/rem use native JS operators when no operand is
+		// fraction-risky, and fall back to the exact runtime otherwise.
+		if name == "+" || name == "-" || name == "*" || name == "quot" || name == "rem" {
+			return c.arithmeticExpr(name, es[1:])
+		}
+
+		if name == "=" && len(es) == 3 {
+			leftExpr, rightExpr := es[1], es[2]
+			if !c.fractionRisk(leftExpr, c.risk) && !c.fractionRisk(rightExpr, c.risk) &&
+				(isScalarLiteral(leftExpr) || isScalarLiteral(rightExpr)) {
+				left, err := c.expr(leftExpr)
+				if err != nil {
+					return "", err
+				}
+				right, err := c.expr(rightExpr)
+				if err != nil {
+					return "", err
+				}
+				return parenIfNeeded(left) + " === " + parenIfNeeded(right), nil
+			}
 		}
 
 		// Two-argument comparisons map to native JS operators.
@@ -658,6 +823,176 @@ func (c *jsCompiler) list(es []mir.Expression) (string, error) {
 		return "", err
 	}
 	return "(" + head + ")(" + args + ")", nil
+}
+
+func isScalarLiteral(expr mir.Expression) bool {
+	switch expr.Type() {
+	case mir.StringExpr, mir.BooleanExpr, mir.NilExpr:
+		return true
+	case mir.NumberExpr:
+		return expr.(*mir.NumberExpression).Denominator == 1
+	case mir.ListExpr:
+		_, ok := quotedSymbolName(expr)
+		return ok
+	}
+	return false
+}
+
+func (c *jsCompiler) arithmeticExpr(name string, args []mir.Expression) (string, error) {
+	risky := false
+	for _, a := range args {
+		if c.fractionRisk(a, c.risk) {
+			risky = true
+			break
+		}
+	}
+	if risky || name == "/" {
+		rt := map[string]string{"+": "add", "-": "sub", "*": "mul", "quot": "quot", "rem": "rem"}[name]
+		argCode, err := c.args(args)
+		if err != nil {
+			return "", err
+		}
+		return rt + "(" + argCode + ")", nil
+	}
+	if len(args) == 0 {
+		if name == "*" {
+			return "1", nil
+		}
+		return "0", nil
+	}
+	if name == "quot" || name == "rem" {
+		if len(args) != 2 {
+			argCode, err := c.args(args)
+			if err != nil {
+				return "", err
+			}
+			return name + "(" + argCode + ")", nil
+		}
+		left, err := c.expr(args[0])
+		if err != nil {
+			return "", err
+		}
+		right, err := c.expr(args[1])
+		if err != nil {
+			return "", err
+		}
+		if name == "quot" {
+			return "Math.trunc(" + parenIfNeeded(left) + " / " + parenIfNeeded(right) + ")", nil
+		}
+		return "(" + parenIfNeeded(left) + " % " + parenIfNeeded(right) + ")", nil
+	}
+	parts := make([]string, 0, len(args))
+	for _, a := range args {
+		code, err := c.expr(a)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, parenIfNeeded(code))
+	}
+	if len(parts) == 1 {
+		if name == "-" {
+			return "-" + parts[0], nil
+		}
+		return parts[0], nil
+	}
+	op := name
+	return strings.Join(parts, " "+op+" "), nil
+}
+
+func (c *jsCompiler) inlineFixedLambda(expr mir.Expression, want int) bool {
+	if !isForm(expr, "fn") {
+		return false
+	}
+	arities, err := parseArities(expr.(*mir.ListExpression).Expressions[1:])
+	if err != nil || len(arities) != 1 || arities[0].variadic || len(arities[0].params) != want {
+		return false
+	}
+	return true
+}
+
+func (c *jsCompiler) nativeCollectionExpr(name string, params []mir.Expression) (bool, string, error) {
+	switch name {
+	case "map", "filter", "reduce":
+		if len(params) < 2 {
+			return false, "", nil
+		}
+		base, err := c.expr(params[0])
+		if err != nil {
+			return true, "", err
+		}
+		base = parenIfNeeded(base)
+		fnExpr := params[1]
+		fnCode, err := c.expr(fnExpr)
+		if err != nil {
+			return true, "", err
+		}
+		switch name {
+		case "map":
+			if c.inlineFixedLambda(fnExpr, 1) {
+				return true, base + ".map(" + fnCode + ")", nil
+			}
+			return true, base + ".map((__x) => " + callCode(fnCode, "__x") + ")", nil
+		case "filter":
+			if c.inlineFixedLambda(fnExpr, 1) {
+				if isForm(fnExpr, "fn") {
+					arities, _ := parseArities(fnExpr.(*mir.ListExpression).Expressions[1:])
+					if len(arities) == 1 && isBooleanForm(arities[0].body) {
+						return true, base + ".filter(" + fnCode + ")", nil
+					}
+				}
+			}
+			return true, base + ".filter((__x) => truthy(" + callCode(fnCode, "__x") + "))", nil
+		case "reduce":
+			if len(params) != 3 {
+				return false, "", nil
+			}
+			initCode, err := c.expr(params[2])
+			if err != nil {
+				return true, "", err
+			}
+			if c.inlineFixedLambda(fnExpr, 2) {
+				return true, base + ".reduce(" + fnCode + ", " + initCode + ")", nil
+			}
+			return true, base + ".reduce((__acc, __x) => " + callCode(fnCode, "__acc, __x") + ", " + initCode + ")", nil
+		}
+	case "split":
+		if len(params) == 2 {
+			base, err := c.expr(params[0])
+			if err != nil {
+				return true, "", err
+			}
+			sep, err := c.expr(params[1])
+			if err != nil {
+				return true, "", err
+			}
+			return true, parenIfNeeded(base) + ".split(" + sep + ")", nil
+		}
+	case "join":
+		if len(params) == 2 {
+			base, err := c.expr(params[0])
+			if err != nil {
+				return true, "", err
+			}
+			sep, err := c.expr(params[1])
+			if err != nil {
+				return true, "", err
+			}
+			return true, parenIfNeeded(base) + ".join(" + sep + ")", nil
+		}
+	case "contains":
+		if len(params) == 2 {
+			base, err := c.expr(params[0])
+			if err != nil {
+				return true, "", err
+			}
+			sub, err := c.expr(params[1])
+			if err != nil {
+				return true, "", err
+			}
+			return true, parenIfNeeded(base) + ".includes(" + sub + ")", nil
+		}
+	}
+	return false, "", nil
 }
 
 func quotedSymbolName(expr mir.Expression) (string, bool) {
@@ -723,6 +1058,10 @@ func (c *jsCompiler) letExpr(params []mir.Expression) (string, error) {
 		return "", fmt.Errorf("let: binding list must have an even number of items")
 	}
 
+	oldRisk := c.risk
+	c.risk = cloneRisk(oldRisk)
+	defer func() { c.risk = oldRisk }()
+
 	var b strings.Builder
 	b.WriteString("(() => {\n")
 	var seen = map[string]bool{}
@@ -739,6 +1078,7 @@ func (c *jsCompiler) letExpr(params []mir.Expression) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		c.risk[name] = c.fractionRisk(bindings[i+1], c.risk)
 		fmt.Fprintf(&b, "%s;\n", prefixMultiline(val, "  let "+mangleName(name)+" = ", "  "))
 	}
 
@@ -1055,6 +1395,15 @@ func (c *jsCompiler) function(forms []mir.Expression) (string, error) {
 		return "", err
 	}
 
+	oldRisk := c.risk
+	c.risk = cloneRisk(oldRisk)
+	defer func() { c.risk = oldRisk }()
+	for _, a := range arities {
+		for _, p := range a.params {
+			c.risk[strings.TrimPrefix(p, "+")] = false
+		}
+	}
+
 	var fixed, variadic []fnArity
 	for _, a := range arities {
 		if a.variadic {
@@ -1207,6 +1556,13 @@ func propertyKey(key string) string {
 		return key
 	}
 	return jsString(key)
+}
+
+func callCode(fn, args string) string {
+	if isValidJSIdent(fn) || strings.HasPrefix(fn, "(") {
+		return fn + "(" + args + ")"
+	}
+	return "(" + fn + ")(" + args + ")"
 }
 
 func parenIfNeeded(code string) string {
