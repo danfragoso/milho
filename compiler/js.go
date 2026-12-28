@@ -165,6 +165,33 @@ func indentLines(code, prefix string) string {
 	return strings.Join(lines, "\n")
 }
 
+func prefixMultiline(code, firstPrefix, contPrefix string) string {
+	lines := strings.Split(code, "\n")
+	if len(lines) == 1 {
+		return firstPrefix + code
+	}
+	var b strings.Builder
+	b.WriteString(firstPrefix + lines[0])
+	for _, line := range lines[1:] {
+		b.WriteString("\n" + contPrefix + line)
+	}
+	return b.String()
+}
+
+func returnLine(indent, code string) string {
+	lines := strings.Split(code, "\n")
+	if len(lines) == 1 {
+		return indent + "return " + code + ";"
+	}
+	var b strings.Builder
+	b.WriteString(indent + "return " + lines[0])
+	for _, line := range lines[1:] {
+		b.WriteString("\n" + indent + line)
+	}
+	b.WriteString(";")
+	return b.String()
+}
+
 func (c *jsCompiler) builtinAliases() string {
 	type alias struct {
 		name string
@@ -252,6 +279,21 @@ func (c *jsCompiler) builtinAliases() string {
 		{"tcp-close", `__m.unsupported("tcp-close")`},
 		{"Real", "true"},
 		{"Feike", "false"},
+		// Runtime helpers used by generated expressions.
+		{"truthy", "__m.truthy"},
+		{"add", "__m.add"},
+		{"sub", "__m.sub"},
+		{"mul", "__m.mul"},
+		{"div", "__m.div"},
+		{"lt", "__m.lt"},
+		{"gt", "__m.gt"},
+		{"lte", "__m.lte"},
+		{"gte", "__m.gte"},
+		{"eq", "__m.eq"},
+		{"not", "__m.not"},
+		{"match", "__m.match"},
+		{"frac", "__m.frac"},
+		{"time", "__m.time"},
 	}
 
 	var b strings.Builder
@@ -450,9 +492,9 @@ func (c *jsCompiler) iife(exprs []mir.Expression) (string, error) {
 	var b strings.Builder
 	b.WriteString("(() => {\n")
 	for _, stmt := range stmts {
-		b.WriteString("  " + indentLines(stmt, "  ") + "\n")
+		b.WriteString(indentLines(stmt, "  ") + "\n")
 	}
-	b.WriteString("  return " + result + ";\n")
+	b.WriteString(returnLine("  ", result) + "\n")
 	b.WriteString("})()")
 	return b.String(), nil
 }
@@ -468,7 +510,7 @@ func (c *jsCompiler) expr(expr mir.Expression) (string, error) {
 		if n.Denominator == 1 {
 			return jsIntLit(n.Numerator), nil
 		}
-		return "__m.frac(" + strconv.FormatInt(n.Numerator, 10) + ", " + strconv.FormatInt(n.Denominator, 10) + ")", nil
+		return "frac(" + strconv.FormatInt(n.Numerator, 10) + ", " + strconv.FormatInt(n.Denominator, 10) + ")", nil
 	case mir.BooleanExpr:
 		if expr.(*mir.BooleanExpression).Val {
 			return "true", nil
@@ -533,7 +575,7 @@ func (c *jsCompiler) list(es []mir.Expression) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			return "__m.time(function () { return " + body + "; })", nil
+			return "time(() => " + body + ")", nil
 		case "import":
 			return "null", nil
 		}
@@ -549,12 +591,23 @@ func (c *jsCompiler) list(es []mir.Expression) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			return "__m." + rt + "(" + args + ")", nil
+			return rt + "(" + args + ")", nil
 		}
 
 		// Everything else is a normal call through the symbol binding, so
 		// user-defined names can shadow builtins (like examples/hello.milho).
-		args, err := c.args(es[1:])
+		paramExprs := es[1:]
+		if (name == "map-get" || name == "map-set" || name == "map-delete") && len(paramExprs) >= 2 {
+			// Map keys normalize symbols and strings to the same key; emit
+			// quoted symbols as plain readable strings in key position.
+			if key, ok := quotedSymbolName(paramExprs[1]); ok {
+				paramExprs = append([]mir.Expression{}, paramExprs...)
+				// Replace by a synthetic string expression for compilation.
+				strExpr, _ := mir.CreateStringExpression(key)
+				paramExprs[1] = strExpr
+			}
+		}
+		args, err := c.args(paramExprs)
 		if err != nil {
 			return "", err
 		}
@@ -570,6 +623,20 @@ func (c *jsCompiler) list(es []mir.Expression) (string, error) {
 		return "", err
 	}
 	return "(" + head + ")(" + args + ")", nil
+}
+
+func quotedSymbolName(expr mir.Expression) (string, bool) {
+	if expr.Type() != mir.ListExpr {
+		return "", false
+	}
+	es := expr.(*mir.ListExpression).Expressions
+	if len(es) != 2 || es[0].Type() != mir.SymbolExpr {
+		return "", false
+	}
+	if es[0].(*mir.SymbolExpression).Identifier != "quote" || es[1].Type() != mir.SymbolExpr {
+		return "", false
+	}
+	return es[1].(*mir.SymbolExpression).Identifier, true
 }
 
 func (c *jsCompiler) args(es []mir.Expression) (string, error) {
@@ -603,7 +670,7 @@ func (c *jsCompiler) ifExpr(params []mir.Expression) (string, error) {
 			return "", err
 		}
 	}
-	return "(__m.truthy(" + cond + ") ? " + thenExpr + " : " + elseExpr + ")", nil
+	return "(truthy(" + cond + ") ? " + thenExpr + " : " + elseExpr + ")", nil
 }
 
 func (c *jsCompiler) letExpr(params []mir.Expression) (string, error) {
@@ -634,7 +701,7 @@ func (c *jsCompiler) letExpr(params []mir.Expression) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		fmt.Fprintf(&b, "  let %s = %s;\n", mangleName(name), indentLines(val, "    "))
+		fmt.Fprintf(&b, "%s;\n", prefixMultiline(val, "  let "+mangleName(name)+" = ", "  "))
 	}
 
 	stmts, result, err := c.block([]mir.Expression{params[1]})
@@ -642,9 +709,9 @@ func (c *jsCompiler) letExpr(params []mir.Expression) (string, error) {
 		return "", err
 	}
 	for _, stmt := range stmts {
-		b.WriteString("  " + indentLines(stmt, "  ") + "\n")
+		b.WriteString(indentLines(stmt, "  ") + "\n")
 	}
-	b.WriteString("  return " + result + ";\n")
+	b.WriteString(returnLine("  ", result) + "\n")
 	b.WriteString("})()")
 	return b.String(), nil
 }
@@ -674,9 +741,9 @@ func (c *jsCompiler) matchExpr(params []mir.Expression) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		clauses = append(clauses, "["+pat+", () => ("+res+")]")
+		clauses = append(clauses, "["+pat+", () => "+res+"]")
 	}
-	return "__m.match(" + value + ", [" + strings.Join(clauses, ", ") + "])", nil
+	return "match(" + value + ", [" + strings.Join(clauses, ", ") + "])", nil
 }
 
 func (c *jsCompiler) mapCreateExpr(params []mir.Expression) (string, error) {
@@ -724,7 +791,7 @@ func (c *jsCompiler) quoted(expr mir.Expression) (string, error) {
 		if n.Denominator == 1 {
 			return jsIntLit(n.Numerator), nil
 		}
-		return "__m.frac(" + strconv.FormatInt(n.Numerator, 10) + ", " + strconv.FormatInt(n.Denominator, 10) + ")", nil
+		return "frac(" + strconv.FormatInt(n.Numerator, 10) + ", " + strconv.FormatInt(n.Denominator, 10) + ")", nil
 	case mir.BooleanExpr:
 		if expr.(*mir.BooleanExpression).Val {
 			return "true", nil
@@ -888,9 +955,9 @@ func (c *jsCompiler) function(forms []mir.Expression) (string, error) {
 		var b strings.Builder
 		b.WriteString(sig + " => {\n")
 		for _, stmt := range stmts {
-			b.WriteString("  " + indentLines(stmt, "  ") + "\n")
+			b.WriteString(indentLines(stmt, "  ") + "\n")
 		}
-		b.WriteString("  return " + result + ";\n")
+		b.WriteString(returnLine("  ", result) + "\n")
 		b.WriteString("}")
 		return b.String(), nil
 	}
@@ -912,9 +979,9 @@ func (c *jsCompiler) function(forms []mir.Expression) (string, error) {
 			return "", err
 		}
 		for _, stmt := range stmts {
-			b.WriteString("    " + indentLines(stmt, "    ") + "\n")
+			b.WriteString(indentLines(stmt, "    ") + "\n")
 		}
-		b.WriteString("    return " + result + ";\n")
+		b.WriteString(returnLine("    ", result) + "\n")
 		b.WriteString("  }\n")
 	}
 
@@ -943,9 +1010,9 @@ func (c *jsCompiler) function(forms []mir.Expression) (string, error) {
 			return "", err
 		}
 		for _, stmt := range stmts {
-			b.WriteString("    " + indentLines(stmt, "    ") + "\n")
+			b.WriteString(indentLines(stmt, "    ") + "\n")
 		}
-		b.WriteString("    return " + result + ";\n")
+		b.WriteString(returnLine("    ", result) + "\n")
 		b.WriteString("  }\n")
 	}
 
